@@ -27,6 +27,6 @@ jobs:
       - name: Build wheel and sdist
         run: python -m build
       - name: Publish package to PyPI
-        uses: pypa/action-publish@v1
+        uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true
