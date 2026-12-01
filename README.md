@@ -48,6 +48,13 @@
 ## Quickstart
 
 ```bash
+pip install frontieragent
+frontier
+```
+
+Or install editable from source:
+
+```bash
 git clone https://github.com/VikasPatel22/frontier-agent.git
 cd frontier-agent
 pip install -e .
