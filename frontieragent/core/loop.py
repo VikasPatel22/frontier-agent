@@ -1,0 +1,289 @@
+"""Cognitive ReAct + Triad Execution Loop with LoopCircuit & GroundAnchor governance."""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+from groundanchor import Verifier as GroundVerifier
+from loopcircuit import CircuitBreaker, CircuitState
+
+from ..memory import AgentMemory
+from ..models.base import ModelProviderError
+from ..models.router import CognitiveModelRouter
+from ..tools.registry import UnifiedToolRegistry
+from ..types import (
+    AgentActionRecord,
+    AgentConfig,
+    Attachment,
+    AutonomyMode,
+    GroundingAuditSummary,
+    LLMMessage,
+    TurnResult,
+)
+
+
+class CognitiveLoop:
+    """
+    Executes multi-step autonomous reasoning + tool execution with:
+    - Real-time steering queue injection (mid-turn user guidance)
+    - Cooperative ESC cancellation
+    - Microsecond-level loopcircuit anti-thrashing governance
+    - Automatic context compaction
+    - Pre-finalization GroundAnchor hallucination verification
+    """
+
+    def __init__(
+        self,
+        config: AgentConfig,
+        router: CognitiveModelRouter,
+        tools: UnifiedToolRegistry,
+        memory: AgentMemory,
+    ):
+        self.config = config
+        self.router = router
+        self.tools = tools
+        self.memory = memory
+        self.ground_verifier = GroundVerifier(grounding_threshold=config.grounding_threshold)
+        self.circuit = CircuitBreaker(
+            max_steps=config.max_steps,
+            max_cost_usd=config.max_cost_usd,
+            max_tokens=config.max_context_tokens,
+            on_trip="intervene",
+        )
+
+    def reset_circuit(self) -> None:
+        self.circuit = CircuitBreaker(
+            max_steps=self.config.max_steps,
+            max_cost_usd=self.config.max_cost_usd,
+            max_tokens=self.config.max_context_tokens,
+            on_trip="intervene",
+        )
+
+    def run_turn(
+        self,
+        user_prompt: str,
+        attachments: Optional[List[Attachment]] = None,
+        status_cb: Optional[Callable[[str, str], None]] = None,
+        action_cb: Optional[Callable[[AgentActionRecord], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        steering_queue: Optional[queue.Queue] = None,
+        ephemeral_context: str = "",
+    ) -> TurnResult:
+        t0 = time.perf_counter()
+        result = TurnResult(user_prompt=user_prompt)
+        self.memory.reset_turn_evidence()
+        self.reset_circuit()
+
+        user_msg = LLMMessage(role="user", content=user_prompt, attachments=list(attachments or []))
+        self.memory.add_message(user_msg)
+
+        thought_chunks: List[str] = []
+        thought_time_s = 0.0
+        modified_set = set()
+
+        for step_idx in range(1, self.config.max_steps + 1):
+            if cancel_event and cancel_event.is_set():
+                result.cancelled = True
+                result.final_answer = "Turn cancelled by user (ESC)."
+                break
+
+            # Drain any live steering messages sent mid-turn by user
+            if steering_queue is not None:
+                steers: List[str] = []
+                while True:
+                    try:
+                        steers.append(str(steering_queue.get_nowait()))
+                    except queue.Empty:
+                        break
+                if steers:
+                    combined = "\n".join(f"[Live user steering]: {s}" for s in steers)
+                    self.memory.add_message(LLMMessage(role="user", content=combined))
+
+            if self.config.auto_compact and self.memory.needs_compaction():
+                compacted_n = self.memory.compact()
+                if compacted_n > 0 and status_cb:
+                    status_cb("compact", f"Compacted {compacted_n} older messages to preserve context...")
+
+            if status_cb:
+                status_cb("thinking", f"Reasoning ({self.router.active_model})...")
+
+            def _build_req_messages() -> List[LLMMessage]:
+                msgs = list(self.memory.messages)
+                if ephemeral_context and msgs:
+                    if msgs[0].role == "system":
+                        msgs[0] = LLMMessage(
+                            role="system",
+                            content=f"{msgs[0].content}\n\n{ephemeral_context}",
+                        )
+                    else:
+                        msgs.insert(0, LLMMessage(role="system", content=ephemeral_context))
+                return msgs
+
+            schemas = self.tools.get_schemas(mode=self.config.mode)
+            req_messages = _build_req_messages()
+
+            t_llm = time.perf_counter()
+            try:
+                llm_resp = self.router.chat(
+                    messages=req_messages,
+                    tools=schemas,
+                    effort=self.config.effort,
+                    status_cb=status_cb,
+                    cancel_event=cancel_event,
+                )
+            except ModelProviderError as exc:
+                if cancel_event and cancel_event.is_set():
+                    result.cancelled = True
+                    result.final_answer = "Turn cancelled by user (ESC)."
+                    break
+                err_low = str(exc).lower()
+                is_ctx_overflow = any(
+                    kw in err_low
+                    for kw in (
+                        "context length",
+                        "maximum context",
+                        "context window",
+                        "too many tokens",
+                        "token limit",
+                        "prompt is too long",
+                        "exceeds the maximum",
+                    )
+                )
+                if self.config.auto_compact and is_ctx_overflow and self.memory.compact(keep_recent=4) > 0:
+                    if status_cb:
+                        status_cb("compact", "Context limit reached — compacting conversation...")
+                    llm_resp = self.router.chat(
+                        messages=_build_req_messages(),
+                        tools=schemas,
+                        effort=self.config.effort,
+                        status_cb=status_cb,
+                        cancel_event=cancel_event,
+                    )
+                else:
+                    raise
+            thought_time_s += time.perf_counter() - t_llm
+            if llm_resp.prompt_tokens > 0:
+                self.memory.last_reported_prompt_tokens = llm_resp.prompt_tokens
+
+            result.prompt_tokens += llm_resp.prompt_tokens
+            result.completion_tokens += llm_resp.completion_tokens
+            result.cost_usd += llm_resp.cost_usd
+
+            if llm_resp.thought:
+                thought_chunks.append(llm_resp.thought)
+
+            self.memory.add_message(
+                LLMMessage(
+                    role="assistant",
+                    content=llm_resp.content,
+                    thought=llm_resp.thought,
+                    tool_calls=llm_resp.tool_calls,
+                )
+            )
+
+            # Finalize if no more tool calls requested
+            if not llm_resp.tool_calls:
+                result.final_answer = llm_resp.content
+                break
+
+            # Execute requested tool calls
+            for tc in llm_resp.tool_calls:
+                if cancel_event and cancel_event.is_set():
+                    result.cancelled = True
+                    result.final_answer = "Turn cancelled by user (ESC)."
+                    break
+
+                if status_cb:
+                    status_cb("tool", f"Running {tc.name}...")
+
+                ok, out, err, rec = self.tools.execute(
+                    tool_name=tc.name,
+                    args=tc.arguments,
+                    mode=self.config.mode,
+                    step_index=step_idx,
+                )
+                result.actions.append(rec)
+                if action_cb:
+                    action_cb(rec)
+
+                if ok and rec.category in ("read", "search") and out:
+                    self.memory.add_evidence(f"{tc.name}:{rec.target}", out)
+
+                if ok and tc.name in ("edit_file", "write_file") and "path" in tc.arguments:
+                    modified_set.add(str(tc.arguments["path"]))
+
+                obs_payload = out if ok else f"ERROR: {err or out}"
+                if len(obs_payload) > 12000:
+                    obs_payload = obs_payload[:12000] + "\n...[truncated]..."
+
+                self.memory.add_message(
+                    LLMMessage(
+                        role="tool",
+                        content=obs_payload,
+                        tool_call_id=tc.id,
+                        tool_name=tc.name,
+                    )
+                )
+
+                # Feed step into LoopCircuit governor
+                intervention = self.circuit.record(
+                    tool_name=tc.name,
+                    arguments=tc.arguments,
+                    result=out if ok else None,
+                    error=err if not ok else None,
+                    cost_usd=llm_resp.cost_usd,
+                    tokens_used=llm_resp.prompt_tokens + llm_resp.completion_tokens,
+                )
+                if intervention.should_trip or intervention.is_warning:
+                    result.interventions.append(intervention.reason)
+                    if intervention.recovery_prompt:
+                        self.memory.add_message(
+                            LLMMessage(role="user", content=f"[LoopCircuit Intervention]\n{intervention.recovery_prompt}")
+                        )
+                    if self.circuit.state == CircuitState.OPEN:
+                        result.circuit_tripped = True
+                        result.final_answer = (
+                            llm_resp.content
+                            or f"Stopped safely by LoopCircuit governor: {intervention.reason}"
+                        )
+                        break
+
+            if result.circuit_tripped or result.cancelled:
+                break
+        else:
+            result.final_answer = (
+                "Reached maximum step budget for this turn. Use `/stats` or continue with a focused prompt."
+            )
+
+        # GroundAnchor deterministic verification against retrieved sources
+        if (
+            self.config.enable_grounding
+            and self.memory.turn_evidence_sources
+            and result.final_answer
+            and not result.cancelled
+        ):
+            if status_cb:
+                status_cb("ground", "Verifying facts with GroundAnchor...")
+            report = self.ground_verifier.verify(
+                sources=self.memory.turn_evidence_sources,
+                response=result.final_answer,
+            )
+            result.grounding = GroundingAuditSummary(
+                checked=True,
+                is_grounded=report.is_grounded,
+                grounding_score=report.grounding_score,
+                risk_level=report.risk_level.value,
+                contradictions=[c.message for c in report.contradictions],
+                latency_ms=report.latency_ms,
+            )
+
+        result.thought_text = "\n\n".join(thought_chunks).strip()
+        result.thought_duration_s = round(thought_time_s, 1)
+        result.modified_files = sorted(modified_set)
+        result.duration_s = round(time.perf_counter() - t0, 2)
+        self.memory.completed_turns.append(result)
+        return result

@@ -1,0 +1,484 @@
+"""Unified Tool Registry uniting FrontierHarness, SearchHarnes, WorkspaceTools, and Verification."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from frontierharness import (
+    CheckpointManager,
+    DiffViewer,
+    ToolEngine,
+    VerificationGate,
+)
+from searchharnes import AGENT_TOOL_SCHEMAS as SEARCH_SCHEMAS, SearchHarnes, execute_agent_tool
+
+from ..types import AgentActionRecord, AutonomyMode
+from .workspace import WorkspaceTools
+
+
+_MUTATING_TOOLS = {"edit_file", "write_file", "run_command", "run_skill_script", "start_background", "kill_task", "revert_checkpoint"}
+_READ_ONLY_TOOLS = {
+    "read_file",
+    "list_dir",
+    "grep_search",
+    "find_files",
+    "git_status",
+    "git_diff",
+    "list_tasks",
+    "list_checkpoints",
+    "web_search",
+    "web_scrape",
+    "web_crawl",
+    "grounded_search",
+    "get_task_status",
+    "list_skills",
+    "use_skill",
+}
+
+
+class UnifiedToolRegistry:
+    """
+    Combines all execution, search, grounding, verification, and workspace tools
+    under sandboxed boundaries and mode enforcement.
+    """
+
+    def __init__(
+        self,
+        workspace: Path,
+        checkpoint_mgr: CheckpointManager,
+        approval_gate: Optional[Any] = None,
+        use_docker: bool = False,
+        skills: Optional[Any] = None,
+    ):
+        self.workspace = workspace.resolve()
+        self.checkpoint_mgr = checkpoint_mgr
+        self.skills = skills
+        self.engine = ToolEngine(
+            workspace_roots=[self.workspace],
+            default_cwd=str(self.workspace),
+            approval_gate=approval_gate,
+            checkpoint_manager=self.checkpoint_mgr,
+        )
+        self.engine.proc.use_docker = use_docker
+        self.ws_tools = WorkspaceTools(self.engine.fs, self.workspace)
+        self.search_engine = SearchHarnes()
+        self.verifier = VerificationGate(process_manager=self.engine.proc)
+
+        self._register_extensions()
+
+    def _register_extensions(self) -> None:
+        self.engine.register_tool("grep_search", self.ws_tools.grep_search, "Search codebase with text or regex.")
+        self.engine.register_tool("find_files", self.ws_tools.find_files, "Find files matching glob pattern.")
+        self.engine.register_tool("git_status", self.ws_tools.git_status, "Inspect git branch and modified files.")
+        self.engine.register_tool("git_diff", self.ws_tools.git_diff, "Inspect unified git diff of changes.")
+
+        # Register SearchHarnes live web & GroundAnchor tools
+        for s_name in ("web_search", "web_scrape", "web_crawl", "grounded_search"):
+            self.engine.register_tool(
+                s_name,
+                lambda _n=s_name, **kw: execute_agent_tool(_n, kw, search_engine=self.search_engine.orchestrator),
+                f"SearchHarnes tool: {s_name}",
+            )
+
+        self.engine.register_tool(
+            "verify_workspace",
+            self._tool_verify_workspace,
+            "Run syntax validation and automated test suite across modified files.",
+        )
+
+        if self.skills is not None:
+            self.engine.register_tool(
+                "list_skills",
+                lambda query="": self._tool_list_skills(query=query),
+                "Discover available agent skills from ~/.frontier/skills and workspace.",
+            )
+            self.engine.register_tool(
+                "use_skill",
+                lambda name, resource="": self._tool_use_skill(name=name, resource=resource),
+                "Load full SKILL.md instructions or a specific reference resource for a skill.",
+            )
+            self.engine.register_tool(
+                "run_skill_script",
+                lambda skill_name, script_name, args="": self._tool_run_skill_script(
+                    skill_name=skill_name, script_name=script_name, args=args
+                ),
+                "Execute a bundled script from an installed skill folder.",
+            )
+
+    def _tool_list_skills(self, query: str = "") -> str:
+        if not self.skills:
+            return json.dumps({"skills": [], "skills_dir": ""})
+        skills = self.skills.list_skills()
+        q = (query or "").strip().lower()
+        out = []
+        for sk in skills:
+            if q and q not in sk.name.lower() and q not in sk.description.lower():
+                continue
+            out.append({
+                "name": sk.name,
+                "description": sk.description,
+                "path": str(sk.path),
+                "scripts": sorted(sk.scripts.keys()),
+                "resources": self.skills.skill_resources.get(sk.name, []),
+            })
+        return json.dumps({"skills_dir": str(self.skills.frontier_skills_dir), "skills": out}, indent=2)
+
+    def _tool_use_skill(self, name: str, resource: str = "") -> str:
+        if not self.skills:
+            return json.dumps({"success": False, "error": "Skills system unavailable."})
+        return json.dumps(self.skills.load_skill_content(name=name, resource=resource), indent=2)
+
+    def _tool_run_skill_script(self, skill_name: str, script_name: str, args: str = "") -> str:
+        if not self.skills:
+            raise ValueError("Skills system unavailable.")
+        sk = self.skills.get_skill(skill_name)
+        if not sk:
+            raise ValueError(f"Skill '{skill_name}' not found.")
+        script_path = sk.scripts.get(script_name)
+        if not script_path or not script_path.exists():
+            avail = ", ".join(sorted(sk.scripts.keys())) or "none"
+            raise ValueError(f"Script '{script_name}' not found in '{sk.name}'. Available: {avail}")
+        extra_args = shlex.split(args, posix=(os.name != "nt")) if args else []
+        argv = [sys.executable, str(script_path), *extra_args] if script_path.suffix == ".py" else [str(script_path), *extra_args]
+        cmd_str = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+        res = self.engine.execute(tool_name="run_command", args={"command": cmd_str})
+        if not res.success:
+            raise RuntimeError(res.error or res.output or f"Skill script '{script_name}' failed.")
+        return res.output
+
+    def _tool_verify_workspace(self, test_command: Optional[str] = None) -> str:
+        cmd = test_command or self.detect_test_command()
+        report = self.verifier.verify_change(
+            modified_files=[],
+            test_command=cmd,
+            cwd=str(self.workspace),
+        )
+        return json.dumps(report.to_dict(), indent=2)
+
+    def detect_test_command(self) -> Optional[str]:
+        if (self.workspace / "pytest.ini").exists() or (self.workspace / "tests").exists() or (self.workspace / "pyproject.toml").exists():
+            return "pytest -q"
+        if (self.workspace / "package.json").exists():
+            return "npm test"
+        if (self.workspace / "Cargo.toml").exists():
+            return "cargo test"
+        if (self.workspace / "go.mod").exists():
+            return "go test ./..."
+        return None
+
+    def set_docker_mode(self, enabled: bool) -> None:
+        self.engine.proc.use_docker = enabled
+
+    def set_approval_gate(self, gate: Optional[Any]) -> None:
+        self.engine.approval_gate = gate
+
+    def get_schemas(self, mode: AutonomyMode = AutonomyMode.AUTO) -> List[Dict[str, Any]]:
+        """Return OpenAI-compatible JSON schemas filtered cleanly by active autonomy mode."""
+        core_schemas: List[Dict[str, Any]] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file or line slice inside the workspace.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Relative or workspace path"},
+                            "start_line": {"type": "integer", "description": "Optional 1-indexed start line"},
+                            "end_line": {"type": "integer", "description": "Optional 1-indexed inclusive end line"},
+                        },
+                        "required": ["path"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "list_dir",
+                    "description": "List files and directories inside the workspace.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "default": "."},
+                            "recursive": {"type": "boolean", "default": False},
+                            "max_entries": {"type": "integer", "default": 100},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "grep_search",
+                    "description": "Search workspace files for substring or regex patterns.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string"},
+                            "path": {"type": "string", "default": "."},
+                            "is_regex": {"type": "boolean", "default": False},
+                            "case_sensitive": {"type": "boolean", "default": False},
+                            "max_matches": {"type": "integer", "default": 40},
+                        },
+                        "required": ["query"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "find_files",
+                    "description": "Find files matching a glob pattern (e.g. '*.py').",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": {"type": "string", "default": "*"},
+                            "path": {"type": "string", "default": "."},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "git_status",
+                    "description": "Show git branch and changed files in workspace.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "git_diff",
+                    "description": "Inspect unified git diff of changes in workspace.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "staged": {"type": "boolean", "default": False},
+                            "file_path": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "description": "Surgical exact-match string replacement in an existing file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "target": {"type": "string", "description": "Exact existing snippet to replace"},
+                            "replacement": {"type": "string", "description": "Replacement snippet"},
+                        },
+                        "required": ["path", "target", "replacement"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "description": "Create or overwrite a file in the workspace.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                            "overwrite": {"type": "boolean", "default": True},
+                        },
+                        "required": ["path", "content"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_command",
+                    "description": "Execute shell command inside workspace (or Docker sandbox if enabled).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "timeout_seconds": {"type": "number", "default": 30.0},
+                        },
+                        "required": ["command"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "verify_workspace",
+                    "description": "Run syntax validation and project test suite.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "test_command": {"type": "string"},
+                        },
+                    },
+                },
+            },
+        ]
+
+        if self.skills is not None:
+            core_schemas.extend([
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "list_skills",
+                        "description": "Discover available SKILL.md modules in ~/.frontier/skills and workspace.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string", "description": "Optional filter text", "default": ""},
+                            },
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "use_skill",
+                        "description": "Load full instructions (SKILL.md) or a bundled resource file for a specific skill before applying it.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "Skill name, e.g. 'frontend-design'"},
+                                "resource": {"type": "string", "description": "Optional relative file inside skill folder", "default": ""},
+                            },
+                            "required": ["name"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "run_skill_script",
+                        "description": "Run a bundled helper script from a discovered skill's scripts/ directory.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "skill_name": {"type": "string"},
+                                "script_name": {"type": "string"},
+                                "args": {"type": "string", "default": ""},
+                            },
+                            "required": ["skill_name", "script_name"],
+                        },
+                    },
+                },
+            ])
+
+        all_schemas = core_schemas + SEARCH_SCHEMAS
+        if mode == AutonomyMode.PLAN:
+            return [s for s in all_schemas if s["function"]["name"] in _READ_ONLY_TOOLS]
+        return all_schemas
+
+    def execute(
+        self,
+        tool_name: str,
+        args: Dict[str, Any],
+        mode: AutonomyMode,
+        step_index: int = 1,
+    ) -> tuple[bool, str, Optional[str], AgentActionRecord]:
+        """Execute a tool with mode guard, diff calculation, and telemetry recording."""
+        if mode == AutonomyMode.PLAN and tool_name in _MUTATING_TOOLS:
+            err = f"Blocked in PLAN mode: '{tool_name}' mutates state. Switch mode with Shift+Tab to execute edits."
+            rec = AgentActionRecord(
+                step_index=step_index,
+                tool_name=tool_name,
+                category="command",
+                summary=f"Blocked {tool_name} in plan mode",
+                success=False,
+                detail=err,
+            )
+            return False, "", err, rec
+
+        norm_args = dict(args)
+        if tool_name in ("read_file", "edit_file", "write_file", "list_dir", "grep_search", "find_files") and "path" in norm_args:
+            raw_p = Path(str(norm_args["path"]))
+            norm_args["path"] = str(raw_p if raw_p.is_absolute() else (self.workspace / raw_p).resolve())
+
+        adds, dels = 0, 0
+        if tool_name in ("edit_file", "write_file") and "path" in norm_args:
+            try:
+                p = self.engine.fs._resolve_and_validate(norm_args["path"])
+                old_txt = p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
+                if tool_name == "edit_file":
+                    new_txt = old_txt.replace(norm_args.get("target", ""), norm_args.get("replacement", ""), 1)
+                else:
+                    new_txt = norm_args.get("content", "")
+                diff_info = DiffViewer.compute_diff(old_txt, new_txt, file_path=str(norm_args["path"]))
+                adds = int(diff_info.get("additions", 0))
+                dels = int(diff_info.get("deletions", 0))
+            except Exception:
+                pass
+
+        res = self.engine.execute(tool_name=tool_name, args=norm_args)
+        err_msg = res.error
+        if not res.success and self.engine.approval_gate is not None:
+            fb = getattr(self.engine.approval_gate, "last_rejection_feedback", None)
+            if fb:
+                err_msg = f"{err_msg or ''}\n[User Amendment]: {fb}".strip()
+                self.engine.approval_gate.last_rejection_feedback = None
+
+        category = self._categorize_tool(tool_name)
+        target = self._extract_target(tool_name, norm_args)
+
+        rec = AgentActionRecord(
+            step_index=step_index,
+            tool_name=tool_name,
+            category=category,
+            summary=self._format_summary(tool_name, target, adds, dels),
+            target=target,
+            success=res.success,
+            duration_ms=res.duration_ms,
+            detail=(res.output or err_msg or "")[:1500],
+            additions=adds,
+            deletions=dels,
+        )
+        return res.success, res.output, err_msg, rec
+
+    @staticmethod
+    def _categorize_tool(name: str) -> str:
+        if name in ("read_file", "list_dir", "grep_search", "find_files", "git_status", "git_diff"):
+            return "read"
+        if name in ("list_skills", "use_skill"):
+            return "skill"
+        if name in ("web_search", "web_scrape", "web_crawl", "grounded_search"):
+            return "search"
+        if name in ("edit_file", "write_file"):
+            return "edit"
+        if name in ("verify_workspace",):
+            return "verify"
+        if name in ("list_tasks", "get_task_status", "manage_task", "check_task", "list_checkpoints"):
+            return "task"
+        return "command"
+
+    @staticmethod
+    def _extract_target(name: str, args: Dict[str, Any]) -> str:
+        if name == "run_skill_script" and args.get("skill_name"):
+            return f"{args['skill_name']}/{args.get('script_name', '')}".strip("/")
+        for key in ("path", "file_path", "name", "skill_name", "task_id", "query", "url", "start_url", "command", "pattern"):
+            val = args.get(key)
+            if val:
+                txt = str(val).replace("\n", " ").strip()
+                if key in ("path", "file_path"):
+                    return Path(txt).name or txt
+                return txt[:70]
+        return name
+
+    @staticmethod
+    def _format_summary(name: str, target: str, adds: int, dels: int) -> str:
+        if name in ("edit_file", "write_file"):
+            delta = f" (+{adds} -{dels})" if (adds or dels) else ""
+            return f"{target}{delta}"
+        return target

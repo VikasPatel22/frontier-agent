@@ -1,0 +1,494 @@
+"""Configuration store, trusted workspace manager, API key resolver, and FRONTIER.md loader."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .types import AgentConfig, AutonomyMode, EffortLevel
+
+
+DEFAULT_MODELS: Dict[str, str] = {
+    "gemini": "gemini-2.5-flash",
+    "openai": "gpt-4o",
+    "openrouter": "anthropic/claude-3.5-sonnet",
+    "anthropic": "claude-3-7-sonnet-latest",
+    "deepseek": "deepseek-chat",
+    "groq": "llama-3.3-70b-versatile",
+    "nvidia": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "ollama": "qwen2.5-coder:latest",
+    "custom": "default",
+}
+
+DEFAULT_BASES: Dict[str, str] = {
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "anthropic": "https://api.anthropic.com/v1",
+    "openai": "https://api.openai.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
+    "ollama": "http://localhost:11434",
+}
+
+ALL_PROVIDERS: Tuple[str, ...] = (
+    "gemini",
+    "openai",
+    "anthropic",
+    "openrouter",
+    "deepseek",
+    "groq",
+    "nvidia",
+    "ollama",
+    "custom",
+)
+
+PROVIDER_ENV_VARS: Dict[str, Tuple[str, ...]] = {
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "openai": ("OPENAI_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "groq": ("GROQ_API_KEY",),
+    "nvidia": ("NVIDIA_API_KEY", "NGC_API_KEY"),
+}
+
+
+def get_frontier_home() -> Path:
+    """Return global configuration directory (~/.frontier)."""
+    override = os.environ.get("FRONTIER_HOME") or os.environ.get("FRONTIERAGENT_HOME")
+    home = Path(override) if override else (Path.home() / ".frontier")
+    home.mkdir(parents=True, exist_ok=True)
+
+    # Migrate legacy ~/.frontieragent config files seamlessly if present
+    if not override:
+        legacy = Path.home() / ".frontieragent"
+        if legacy.exists() and legacy.is_dir():
+            for fname in ("config.json", "trusted.json"):
+                src = legacy / fname
+                dst = home / fname
+                if src.exists() and not dst.exists():
+                    try:
+                        dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+                    except OSError:
+                        pass
+    return home
+
+
+def get_frontier_skills_dir(home_dir: Optional[Path] = None) -> Path:
+    """Return global FrontierAgent skills directory (~/.frontier/skills)."""
+    base = Path(home_dir) if home_dir else get_frontier_home()
+    skills_dir = base / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    return skills_dir
+
+
+class ConfigManager:
+    """Reads/writes global config, trusted directories, and detects local providers."""
+
+    def __init__(self, home_dir: Optional[Path] = None):
+        self.home = Path(home_dir) if home_dir else get_frontier_home()
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.skills_dir = get_frontier_skills_dir(self.home)
+        self.config_path = self.home / "config.json"
+        self.trusted_path = self.home / "trusted.json"
+
+    def load_raw(self) -> Dict[str, Any]:
+        if not self.config_path.exists():
+            return {}
+        try:
+            return json.loads(self.config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def save_raw(self, data: Dict[str, Any]) -> None:
+        self.config_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def load_config(self, overrides: Optional[Dict[str, Any]] = None) -> AgentConfig:
+        raw = self.load_raw()
+        merged = {**raw, **(overrides or {})}
+
+        mode_val = merged.get("mode", "auto")
+        effort_val = merged.get("effort", "high")
+        try:
+            mode = AutonomyMode(mode_val)
+        except ValueError:
+            mode = AutonomyMode.AUTO
+        try:
+            effort = EffortLevel(effort_val)
+        except ValueError:
+            effort = EffortLevel.HIGH
+
+        return AgentConfig(
+            provider=str(merged.get("provider", "auto")),
+            model=str(merged.get("model", "")),
+            fast_model=str(merged.get("fast_model", "")),
+            effort=effort,
+            mode=mode,
+            theme=str(merged.get("theme", "cyberpunk")),
+            use_docker=bool(merged.get("use_docker", False)),
+            enable_grounding=bool(merged.get("enable_grounding", True)),
+            grounding_threshold=float(merged.get("grounding_threshold", 0.65)),
+            auto_compact=bool(merged.get("auto_compact", True)),
+            max_steps=int(merged.get("max_steps", 30)),
+            max_cost_usd=float(merged.get("max_cost_usd", 5.00)),
+            max_context_tokens=int(merged.get("max_context_tokens", 128000)),
+            custom_skills_path=merged.get("custom_skills_path"),
+            api_base=merged.get("api_base"),
+            api_key=merged.get("api_key"),
+            ollama_host=str(merged.get("ollama_host") or os.environ.get("OLLAMA_HOST") or "http://localhost:11434"),
+            temperature=float(merged.get("temperature", 0.2)),
+        )
+
+    def resolve_api_key(self, provider: str, explicit_key: Optional[str] = None) -> Optional[str]:
+        if explicit_key:
+            return explicit_key
+        raw = self.load_raw()
+        stored_keys = raw.get("api_keys", {})
+        if isinstance(stored_keys, dict) and stored_keys.get(provider):
+            return str(stored_keys[provider])
+        for env_name in PROVIDER_ENV_VARS.get(provider, ()):
+            val = os.environ.get(env_name)
+            if val:
+                return val.strip()
+        return None
+
+    def resolve_api_base(self, provider: str, explicit_base: Optional[str] = None) -> Optional[str]:
+        if explicit_base:
+            return explicit_base.strip().rstrip("/")
+        raw = self.load_raw()
+        stored_bases = raw.get("api_bases", {})
+        if isinstance(stored_bases, dict) and stored_bases.get(provider):
+            return str(stored_bases[provider]).strip().rstrip("/")
+        return DEFAULT_BASES.get(provider)
+
+    def resolve_provider_model(self, provider: str, explicit_model: Optional[str] = None) -> str:
+        if explicit_model:
+            return explicit_model
+        raw = self.load_raw()
+        stored_models = raw.get("provider_models", {})
+        if isinstance(stored_models, dict) and stored_models.get(provider):
+            return str(stored_models[provider])
+        return DEFAULT_MODELS.get(provider, "")
+
+    def set_provider_config(
+        self,
+        provider: str,
+        api_key: Optional[str] = None,
+        api_base: Optional[str] = None,
+        model: Optional[str] = None,
+        set_default: bool = True,
+    ) -> None:
+        prov = provider.strip().lower()
+        raw = self.load_raw()
+
+        if api_key is not None and api_key.strip():
+            keys = raw.get("api_keys", {})
+            if not isinstance(keys, dict):
+                keys = {}
+            keys[prov] = api_key.strip()
+            raw["api_keys"] = keys
+
+        if api_base is not None and api_base.strip():
+            bases = raw.get("api_bases", {})
+            if not isinstance(bases, dict):
+                bases = {}
+            bases[prov] = api_base.strip().rstrip("/")
+            raw["api_bases"] = bases
+
+        if model is not None and model.strip():
+            pmodels = raw.get("provider_models", {})
+            if not isinstance(pmodels, dict):
+                pmodels = {}
+            pmodels[prov] = model.strip()
+            raw["provider_models"] = pmodels
+            if set_default:
+                raw["model"] = model.strip()
+
+        if set_default:
+            raw["provider"] = prov
+            if model and model.strip():
+                raw["model"] = model.strip()
+            else:
+                # Sync top-level model cleanly when changing active provider
+                pmodels = raw.get("provider_models", {})
+                raw["model"] = (pmodels.get(prov) if isinstance(pmodels, dict) else None) or DEFAULT_MODELS.get(prov, "")
+
+        self.save_raw(raw)
+
+    def set_provider_key(self, provider: str, key: str, set_default: bool = True) -> None:
+        self.set_provider_config(provider=provider, api_key=key, set_default=set_default)
+
+    def detect_active_provider(self, config: AgentConfig) -> Tuple[str, str]:
+        """Determine active (provider, model) cleanly without hard crashes."""
+        if config.provider not in ("", "auto"):
+            prov = config.provider.lower()
+            model = self.resolve_provider_model(prov, config.model or None)
+            return prov, model
+
+        for prov in ("gemini", "anthropic", "openai", "openrouter", "deepseek", "groq", "nvidia"):
+            if self.resolve_api_key(prov, config.api_key):
+                return prov, self.resolve_provider_model(prov, config.model or None)
+
+        if self.resolve_api_base("custom", config.api_base):
+            return "custom", self.resolve_provider_model("custom", config.model or None)
+
+        # Check local Ollama daemon quickly (300ms timeout)
+        if probe_ollama(config.ollama_host):
+            models = list_ollama_models(config.ollama_host)
+            chosen = config.model or (models[0] if models else DEFAULT_MODELS["ollama"])
+            return "ollama", chosen
+
+        return "unconfigured", "no-model-configured"
+
+    # --- Workspace Trust Store ---
+
+    def _load_trusted(self) -> List[str]:
+        if not self.trusted_path.exists():
+            return []
+        try:
+            data = json.loads(self.trusted_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError):
+            return []
+
+    def is_workspace_trusted(self, workspace: Path) -> bool:
+        resolved = str(workspace.resolve())
+        trusted = self._load_trusted()
+        return any(resolved == t or resolved.startswith(t + os.sep) for t in trusted)
+
+    def trust_workspace(self, workspace: Path) -> None:
+        resolved = str(workspace.resolve())
+        trusted = self._load_trusted()
+        if resolved not in trusted:
+            trusted.append(resolved)
+            self.trusted_path.write_text(json.dumps(trusted, indent=2), encoding="utf-8")
+
+
+def probe_ollama(host: str = "http://localhost:11434") -> bool:
+    """Fast local ping to see if Ollama daemon is active."""
+    import urllib.request
+    import urllib.error
+
+    url = f"{host.rstrip('/')}/api/tags"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=0.35) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def list_ollama_models(host: str = "http://localhost:11434") -> List[str]:
+    """Fetch installed local Ollama model tags."""
+    import urllib.request
+
+    url = f"{host.rstrip('/')}/api/tags"
+    try:
+        with urllib.request.urlopen(url, timeout=1.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return [m["name"] for m in payload.get("models", []) if "name" in m]
+    except Exception:
+        return []
+
+
+def mask_secret(secret: Optional[str]) -> str:
+    """Return safely redacted API key preview (e.g., sk-...abcd)."""
+    if not secret:
+        return "Not set"
+    s = secret.strip()
+    if len(s) <= 8:
+        return "*" * len(s)
+    return f"{s[:4]}...{s[-4:]}"
+
+
+def fetch_endpoint_models(
+    provider: str,
+    api_key: Optional[str] = None,
+    api_base: Optional[str] = None,
+    timeout: float = 8.0,
+) -> Tuple[List[Dict[str, str]], Optional[str]]:
+    """
+    Live-query an LLM provider or custom endpoint for all available models.
+    Returns (list_of_{'id': ..., 'info': ...}, optional_error_message).
+    """
+    import urllib.error
+    import urllib.request
+
+    prov = provider.strip().lower()
+    base = (api_base or DEFAULT_BASES.get(prov) or "").strip().rstrip("/")
+    if not base:
+        return [], f"No endpoint base URL configured for provider '{prov}'."
+
+    headers = {"User-Agent": "FrontierAgent/0.1.0", "Accept": "application/json"}
+
+    if prov == "gemini":
+        if not api_key:
+            return [], "GEMINI_API_KEY is required to query Gemini /models."
+        url = f"{base}/models?key={api_key}&pageSize=100"
+    elif prov == "anthropic":
+        if not api_key:
+            return [], "ANTHROPIC_API_KEY is required to query Anthropic /models."
+        url = f"{base}/models"
+        headers["x-api-key"] = api_key
+        headers["anthropic-version"] = "2023-06-01"
+    elif prov == "ollama":
+        url = f"{base}/api/tags"
+    else:
+        # OpenAI, OpenRouter, DeepSeek, Groq, NVIDIA NIM, and any custom OpenAI-compatible gateway
+        if prov in ("openai", "openrouter", "deepseek", "groq") and not api_key:
+            return [], f"API key is required for '{prov}'."
+        if prov == "nvidia" and "nvidia.com" in base and not api_key:
+            return [], "NVIDIA_API_KEY is required for hosted NVIDIA NIM (integrate.api.nvidia.com)."
+        url = base if base.endswith("/models") else f"{base}/models"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+    url = url.strip()
+    if not url.startswith(("http://", "https://")):
+        return [], f"Invalid endpoint URL '{url}' — must begin with http:// or https://."
+
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            payload = json.loads(raw)
+    except urllib.error.HTTPError as e:
+        err_txt = ""
+        try:
+            err_txt = e.read().decode("utf-8", errors="replace")[:240]
+        except Exception:
+            pass
+        return [], f"HTTP {e.code} querying {url}: {err_txt or e.reason}"
+    except Exception as e:
+        return [], f"Request failed querying {url}: {e}"
+
+    models: List[Dict[str, str]] = []
+    if prov == "gemini":
+        for item in payload.get("models", []):
+            methods = item.get("supportedGenerationMethods", [])
+            if methods and "generateContent" not in methods:
+                continue
+            mid = str(item.get("name", "")).removeprefix("models/")
+            if mid:
+                in_lim = item.get("inputTokenLimit")
+                disp = item.get("displayName", "")
+                info = f"{disp}" + (f" · {in_lim // 1000}k ctx" if isinstance(in_lim, int) and in_lim >= 1000 else "")
+                models.append({"id": mid, "info": info.strip(" ·")})
+    elif prov == "ollama":
+        for item in payload.get("models", []):
+            mid = str(item.get("name", ""))
+            if mid:
+                det = item.get("details", {})
+                info = " · ".join(str(x) for x in (det.get("family"), det.get("parameter_size")) if x)
+                models.append({"id": mid, "info": info})
+    else:
+        items = payload.get("data", payload) if isinstance(payload, dict) else payload
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or item.get("name") or "")
+                if mid:
+                    ctx = item.get("context_length") or item.get("max_context_length")
+                    owner = item.get("owned_by") or item.get("display_name") or ""
+                    info = str(owner) + (f" · {int(ctx) // 1000}k ctx" if isinstance(ctx, int) and ctx >= 1000 else "")
+                    models.append({"id": mid, "info": info.strip(" ·")})
+
+    # Deduplicate while sorting predictably
+    seen = set()
+    unique: List[Dict[str, str]] = []
+    for m in models:
+        if m["id"] not in seen:
+            seen.add(m["id"])
+            unique.append(m)
+    unique.sort(key=lambda x: x["id"])
+    return unique, None
+
+
+def shorten_path(path: Path) -> str:
+    """Render ~/... style display path like modern developer CLIs."""
+    try:
+        rel = path.resolve().relative_to(Path.home().resolve())
+        return "~/" + rel.as_posix()
+    except ValueError:
+        return str(path.resolve())
+
+
+def discover_project_context(workspace: Path) -> str:
+    """Build concise repository context from FRONTIER.md / AGENTS.md / directory layout & git."""
+    sections: List[str] = []
+
+    for mem_name in ("FRONTIER.md", "AGENTS.md", "CLAUDE.md"):
+        mem_file = workspace / mem_name
+        if mem_file.exists() and mem_file.is_file():
+            try:
+                text = mem_file.read_text(encoding="utf-8", errors="replace")[:4000]
+                sections.append(f"### Project Instructions ({mem_name})\n{text}")
+            except OSError:
+                pass
+
+    # Detect git branch & modified summary without blocking
+    try:
+        branch_proc = subprocess.run(
+            ["git", "-C", str(workspace), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if branch_proc.returncode == 0:
+            branch = branch_proc.stdout.strip()
+            status_proc = subprocess.run(
+                ["git", "-C", str(workspace), "status", "--short"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            status_lines = status_proc.stdout.strip().splitlines()[:15]
+            sections.append(
+                f"### Git State\nBranch: {branch}\n"
+                + ("\n".join(status_lines) if status_lines else "Clean working tree.")
+            )
+    except Exception:
+        pass
+
+    # Top-level files
+    try:
+        entries = sorted(
+            [f"{e.name}/" if e.is_dir() else e.name for e in workspace.iterdir() if not e.name.startswith(".git")][:40]
+        )
+        if entries:
+            sections.append("### Top-Level Entries\n" + ", ".join(entries))
+    except OSError:
+        pass
+
+    return "\n\n".join(sections)
+
+
+def initialize_frontier_md(workspace: Path) -> Path:
+    """Scan workspace and synthesize a clean FRONTIER.md project memory guide."""
+    entries = [e.name for e in workspace.iterdir() if not e.name.startswith(".")]
+    test_cmd = "pytest"
+    if (workspace / "package.json").exists():
+        test_cmd = "npm test"
+    elif (workspace / "Cargo.toml").exists():
+        test_cmd = "cargo test"
+    elif (workspace / "go.mod").exists():
+        test_cmd = "go test ./..."
+
+    content = (
+        f"# FRONTIER.md — Project Guide\n\n"
+        f"- **Workspace:** `{workspace.name}`\n"
+        f"- **Detected Test Runner:** `{test_cmd}`\n"
+        f"- **Top-Level Structure:** {', '.join(sorted(entries)[:25])}\n\n"
+        f"## Agent Conventions\n"
+        f"- Prefer surgical `edit_file` changes over full file overwrites.\n"
+        f"- Always run syntax checks / tests (`{test_cmd}`) after edits.\n"
+        f"- Ground all factual technical claims using `search_web` / `read_file`.\n"
+    )
+    target = workspace / "FRONTIER.md"
+    target.write_text(content, encoding="utf-8")
+    return target

@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "frontieragent"
+version = "0.1.0"
+description = "Sovereign, hallucination-verified, multi-model autonomous coding & research AI agent built on the Frontier stack."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Vikas Patel", email = "VikasPatel22@users.noreply.github.com"}
+]
+keywords = [
+    "ai-agent",
+    "autonomous-agent",
+    "coding-agent",
+    "cli-agent",
+    "terminal-ui",
+    "groundanchor",
+    "loopcircuit",
+    "frontierharness",
+    "searchharnes",
+    "tuiharness",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Code Generators",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "frontierharness>=0.1.2",
+    "loopcircuit>=0.1.0",
+    "groundanchor>=0.1.0",
+    "searchharnes>=0.1.0",
+    "tuiharness>=0.1.0",
+]
+
+[project.scripts]
+frontier = "frontieragent.cli:main"
+frontieragent = "frontieragent.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/VikasPatel22/frontier-agent"
+Repository = "https://github.com/VikasPatel22/frontier-agent"
+Issues = "https://github.com/VikasPatel22/frontier-agent/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["frontieragent*"]

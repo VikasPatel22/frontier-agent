@@ -1,0 +1,290 @@
+"""Master FrontierAgent Runtime coordinating router, memory, tools, skills, and loop."""
+
+from __future__ import annotations
+
+import queue
+import threading
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from frontierharness import CheckpointManager, PromptBuilder
+
+from ..config import ConfigManager, discover_project_context
+from ..memory import AgentMemory
+from ..models.base import BaseModelAdapter
+from ..models.router import CognitiveModelRouter
+from ..tools.registry import UnifiedToolRegistry
+from ..tools.skills_bridge import SkillsBridge
+from ..types import (
+    AgentActionRecord,
+    AgentConfig,
+    Attachment,
+    AutonomyMode,
+    EffortLevel,
+    LLMMessage,
+    TurnResult,
+    TurnRewindPoint,
+)
+from .loop import CognitiveLoop
+from .planner import TaskDAGPlanner
+
+
+class FrontierAgent:
+    """
+    Sovereign, multi-model autonomous AI agent uniting:
+    - frontierharness (safe workspace execution, diffs, checkpoints, verification)
+    - loopcircuit (sub-millisecond anti-thrash governor)
+    - groundanchor (sub-10ms factual hallucination verification)
+    - searchharnes (subscription-free web search & markdown scraping)
+    - tuiharness (TrueColor cybernetic UI cockpit)
+    - agent-skills (dynamic modular SKILL.md integration)
+    """
+
+    def __init__(
+        self,
+        workspace: Optional[Path] = None,
+        config: Optional[AgentConfig] = None,
+        config_mgr: Optional[ConfigManager] = None,
+        approval_gate: Optional[Any] = None,
+    ):
+        self.workspace = Path(workspace or Path.cwd()).resolve()
+        self.config_mgr = config_mgr or ConfigManager()
+        self.config = config or self.config_mgr.load_config()
+
+        self.memory = AgentMemory(
+            workspace=self.workspace,
+            max_context_tokens=self.config.max_context_tokens,
+        )
+        self.checkpoint_mgr = CheckpointManager(
+            storage_dir=self.workspace / ".frontier" / "checkpoints",
+            session_id=self.memory.session_id,
+        )
+        self.skills = SkillsBridge(
+            workspace=self.workspace,
+            frontier_skills_dir=self.config_mgr.skills_dir,
+            custom_skills_path=self.config.custom_skills_path,
+        )
+        self.tools = UnifiedToolRegistry(
+            workspace=self.workspace,
+            checkpoint_mgr=self.checkpoint_mgr,
+            approval_gate=approval_gate,
+            use_docker=self.config.use_docker,
+            skills=self.skills,
+        )
+        self.router = CognitiveModelRouter(config=self.config, config_mgr=self.config_mgr)
+        self.planner = TaskDAGPlanner()
+        self.loop = CognitiveLoop(
+            config=self.config,
+            router=self.router,
+            tools=self.tools,
+            memory=self.memory,
+        )
+
+        self.total_cost_usd: float = 0.0
+        self.total_tokens: int = 0
+        self._global_sessions_dir: Path = self.config_mgr.home / "sessions"
+        self._init_system_prompt()
+
+    def _init_system_prompt(self) -> None:
+        role_name = "explorer" if self.config.mode == AutonomyMode.PLAN else "general"
+        builder = PromptBuilder(engine=self.tools.engine, skill_manager=None)
+        base_prompt = builder.build(
+            role=role_name,
+            workspace_root=str(self.workspace),
+        )
+        repo_ctx = discover_project_context(self.workspace)
+        skills_ctx = self.skills.build_system_prompt_section()
+        lessons = self.memory.load_recent_lessons()
+
+        extra = [
+            base_prompt,
+            "### Core Capabilities",
+            "- Use `read_file`, `grep_search`, `find_files`, `list_dir` to inspect code efficiently before editing.",
+            "- Use `web_search`, `web_scrape`, `grounded_search` (SearchHarnes) for live up-to-date web docs with zero subscription cost.",
+            "- Use `edit_file` for surgical diffs; prefer `verify_workspace` after edits.",
+            "- Never fabricate numbers, test results, file contents, or versions not directly observed.",
+        ]
+        if repo_ctx:
+            extra.append(repo_ctx)
+        if skills_ctx:
+            extra.append(skills_ctx)
+        if lessons:
+            extra.append("### Recent Episodic Lessons\n" + "\n".join(f"- {l}" for l in lessons))
+
+        sys_msg = LLMMessage(role="system", content="\n\n".join(extra))
+        if self.memory.messages and self.memory.messages[0].role == "system":
+            self.memory.messages[0] = sys_msg
+        else:
+            self.memory.messages.insert(0, sys_msg)
+
+    def refresh_system_prompt(self) -> None:
+        self._init_system_prompt()
+
+    def set_model_adapter(self, adapter: BaseModelAdapter) -> None:
+        self.router.set_custom_adapter(adapter)
+
+    def run(
+        self,
+        prompt: str,
+        attachments: Optional[List[Attachment]] = None,
+        status_cb: Optional[Callable[[str, str], None]] = None,
+        action_cb: Optional[Callable[[AgentActionRecord], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        steering_queue: Optional[queue.Queue] = None,
+    ) -> TurnResult:
+        turn_num = len(self.memory.completed_turns) + 1
+        cp = self.checkpoint_mgr.create_checkpoint(
+            label=f"turn_{turn_num}: {prompt.strip()[:40]}",
+            session_event_index=len(self.memory.messages),
+        )
+        rp = TurnRewindPoint(
+            turn_number=turn_num,
+            user_prompt=prompt,
+            message_index_before=len(self.memory.messages),
+            completed_turns_before=len(self.memory.completed_turns),
+            checkpoint_id=cp.checkpoint_id,
+            total_cost_before=self.total_cost_usd,
+            total_tokens_before=self.total_tokens,
+        )
+
+        # Refresh live skill discovery from ~/.frontier/skills and workspace before every turn
+        self.skills.discover()
+        self.refresh_system_prompt()
+        skill_context, _ = self.skills.build_turn_skill_context(prompt)
+
+        turn = self.loop.run_turn(
+            user_prompt=prompt,
+            attachments=attachments,
+            status_cb=status_cb,
+            action_cb=action_cb,
+            cancel_event=cancel_event,
+            steering_queue=steering_queue,
+            ephemeral_context=skill_context,
+        )
+        rp.lines_added = sum(a.additions for a in turn.actions)
+        rp.lines_removed = sum(a.deletions for a in turn.actions)
+        rp.commands_run = [a.target for a in turn.actions if a.category == "command" and a.target]
+        rp.files_touched = list(turn.modified_files)
+        self.memory.rewind_points.append(rp)
+
+        self.total_cost_usd += turn.cost_usd
+        self.total_tokens += turn.prompt_tokens + turn.completion_tokens
+        self.save_session()
+        return turn
+
+    def save_session(self) -> Optional[Path]:
+        """Persist active session conversation, turn metrics, and rewind anchors for `/resume`."""
+        return self.memory.save_snapshot(
+            provider=self.router.active_provider,
+            model=self.router.active_model,
+            total_cost_usd=self.total_cost_usd,
+            total_tokens=self.total_tokens,
+            global_sessions_dir=self._global_sessions_dir,
+        )
+
+    def list_saved_sessions(self) -> List[Dict[str, Any]]:
+        """List saved past sessions newest-first for `/resume`."""
+        return self.memory.list_saved_sessions(
+            workspace=self.workspace,
+            global_sessions_dir=self._global_sessions_dir,
+        )
+
+    def resume_session(self, state_path: Path) -> Dict[str, Any]:
+        """Restore a previous saved session into active memory and update checkpoint session id."""
+        sys_msg = self.memory.messages[0] if self.memory.messages and self.memory.messages[0].role == "system" else None
+        meta = self.memory.load_snapshot(Path(state_path), preserve_system_msg=sys_msg)
+        self.total_cost_usd = float(meta.get("total_cost_usd", 0.0))
+        self.total_tokens = int(meta.get("total_tokens", 0))
+        self.checkpoint_mgr.session_id = self.memory.session_id
+        self.checkpoint_mgr.storage_dir = self.workspace / ".frontier" / "checkpoints" / self.memory.session_id
+        self.checkpoint_mgr._checkpoints.clear()
+        self.checkpoint_mgr._active_checkpoint = None
+        self.checkpoint_mgr._ensure_storage()
+        return meta
+
+    def rewind_to(self, turn_number: int) -> Dict[str, Any]:
+        """
+        Rewind both conversation state and workspace files back to BEFORE `turn_number` ran.
+        Reverts checkpoints in reverse chronological order so multi-turn edits undo cleanly.
+        """
+        rp_idx: Optional[int] = None
+        for idx, rp in enumerate(self.memory.rewind_points):
+            if rp.turn_number == turn_number:
+                rp_idx = idx
+                break
+        if rp_idx is None:
+            return {"success": False, "error": f"Turn #{turn_number} not found in rewind history."}
+
+        target_rp = self.memory.rewind_points[rp_idx]
+        undone_rps = self.memory.rewind_points[rp_idx:]
+
+        reverted_files: List[str] = []
+        deleted_files: List[str] = []
+
+        # Revert checkpoints from newest down to target_rp.checkpoint_id
+        cp_list = self.checkpoint_mgr._checkpoints
+        cp_start_idx: Optional[int] = None
+        for idx, cp in enumerate(cp_list):
+            if cp.checkpoint_id == target_rp.checkpoint_id:
+                cp_start_idx = idx
+                break
+
+        if cp_start_idx is not None:
+            for _ in range(len(cp_list) - cp_start_idx):
+                res = self.checkpoint_mgr.revert()
+                if res.get("success"):
+                    reverted_files.extend(res.get("reverted_files", []))
+                    deleted_files.extend(res.get("deleted_files", []))
+
+        self.memory.messages = self.memory.messages[:target_rp.message_index_before]
+        self.memory.completed_turns = self.memory.completed_turns[:target_rp.completed_turns_before]
+        self.memory.rewind_points = self.memory.rewind_points[:rp_idx]
+        self.memory.reset_turn_evidence()
+        self.total_cost_usd = target_rp.total_cost_before
+        self.total_tokens = target_rp.total_tokens_before
+        self.save_session()
+
+        return {
+            "success": True,
+            "target_turn_number": target_rp.turn_number,
+            "target_prompt": target_rp.user_prompt,
+            "rewound_turns": len(undone_rps),
+            "reverted_files": sorted(set(reverted_files)),
+            "deleted_files": sorted(set(deleted_files)),
+            "lines_reverted_added": sum(r.lines_added for r in undone_rps),
+            "lines_reverted_removed": sum(r.lines_removed for r in undone_rps),
+            "commands_that_ran": [c for r in undone_rps for c in r.commands_run],
+        }
+
+    def run_direct_command(self, command: str) -> tuple[bool, str, Optional[str], AgentActionRecord]:
+        """Execute a direct shell command via `/run-command` or `!cmd` inside workspace."""
+        return self.tools.execute(
+            tool_name="run_command",
+            args={"command": command},
+            mode=AutonomyMode.YOLO,
+            step_index=0,
+        )
+
+    def btw(self, question: str) -> str:
+        """Answer a side-question cleanly without polluting the main session history."""
+        ephemeral = [
+            self.memory.messages[0],
+            LLMMessage(role="user", content=f"[Quick /btw side question — answer concisely]\n{question}"),
+        ]
+        resp = self.router.chat(messages=ephemeral, tools=None, effort=EffortLevel.LOW, use_fast_model=True)
+        self.total_cost_usd += resp.cost_usd
+        self.total_tokens += resp.prompt_tokens + resp.completion_tokens
+        return resp.content
+
+    def undo(self) -> Dict[str, Any]:
+        return self.checkpoint_mgr.revert()
+
+    def list_checkpoints(self) -> List[Dict[str, Any]]:
+        return self.checkpoint_mgr.list_checkpoints()
+
+    def compact(self) -> int:
+        return self.memory.compact()
+
+    def clear(self) -> None:
+        self.memory.clear()
+        self._init_system_prompt()
