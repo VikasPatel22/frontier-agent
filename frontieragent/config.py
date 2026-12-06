@@ -57,6 +57,76 @@ PROVIDER_ENV_VARS: Dict[str, Tuple[str, ...]] = {
 }
 
 
+def parse_context_length(raw_value: Any) -> Optional[int]:
+    """Parse shorthand/numeric context token limits such as '256k', '1m', '262,144', or 1000000."""
+    if isinstance(raw_value, bool) or raw_value is None:
+        return None
+    if isinstance(raw_value, (int, float)):
+        val = int(raw_value)
+        return val if val >= 1024 else None
+    text = str(raw_value).strip().lower().replace(",", "").replace("_", "").replace(" ", "")
+    if not text:
+        return None
+    if text.endswith("tokens"):
+        text = text[:-6]
+    elif text.endswith("tok"):
+        text = text[:-3]
+    mult = 1
+    if text.endswith("m"):
+        mult = 1_000_000
+        text = text[:-1]
+    elif text.endswith("k"):
+        mult = 1_000
+        text = text[:-1]
+    try:
+        val = int(float(text) * mult)
+        return val if val >= 1024 else None
+    except ValueError:
+        return None
+
+
+def format_context_length(tokens: int) -> str:
+    """Format token counts cleanly for interactive display (e.g., 262,144 -> '256k (262,144)')."""
+    if tokens >= 1_000_000 and tokens % 1_000_000 == 0:
+        return f"{tokens // 1_000_000}M ({tokens:,})"
+    if tokens == 262_144:
+        return "256k (262,144)"
+    if tokens == 131_072:
+        return "128k (131,072)"
+    if tokens == 524_288:
+        return "512k (524,288)"
+    if tokens >= 1_000 and tokens % 1_000 == 0:
+        return f"{tokens // 1_000}k ({tokens:,})"
+    return f"{tokens:,}"
+
+
+def infer_model_context_limit(provider: str, model: str) -> int:
+    """Infer model's native context length: 1M Gemini/GLM-5, 262K Mistral Large 4/Nemotron, 128K fallback."""
+    p = (provider or "").strip().lower()
+    m = (model or "").strip().lower()
+    if "gemini" in m or p == "gemini":
+        return 2_000_000 if "1.5-pro" in m else 1_000_000
+    if "glm-5" in m or "glm5" in m:
+        return 1_000_000
+    if "gpt-4.1" in m:
+        return 1_000_000
+    if "claude" in m or p == "anthropic":
+        return 1_000_000 if "1m" in m else 200_000
+    if "gpt-5" in m:
+        return 400_000
+    if m.startswith(("o1", "o3", "o4")) or any(tok in m for tok in ("/o1", "/o3", "/o4")):
+        return 200_000
+    if "mistral" in m or "codestral" in m or "nemotron" in m or "qwen3" in m:
+        return 262_144
+    if "llama-4" in m or "scout" in m or "maverick" in m:
+        return 512_000
+    if "qwen2.5" in m or "grok" in m:
+        return 131_072
+    if p == "ollama":
+        return 32_768
+    return 128_000
+
+
 def get_frontier_home() -> Path:
     """Return global configuration directory (~/.frontier)."""
     override = os.environ.get("FRONTIER_HOME") or os.environ.get("FRONTIERAGENT_HOME")
@@ -170,7 +240,7 @@ class ConfigManager:
             auto_compact=bool(merged.get("auto_compact", True)),
             max_steps=int(merged.get("max_steps", 30)),
             max_cost_usd=float(merged.get("max_cost_usd", 5.00)),
-            max_context_tokens=int(merged.get("max_context_tokens", 128000)),
+            max_context_tokens=int(merged.get("max_context_tokens") or 0),
             custom_skills_path=merged.get("custom_skills_path"),
             api_base=merged.get("api_base"),
             api_key=merged.get("api_key"),
@@ -208,6 +278,66 @@ class ConfigManager:
         if isinstance(stored_models, dict) and stored_models.get(provider):
             return str(stored_models[provider])
         return DEFAULT_MODELS.get(provider, "")
+
+    def get_model_context_limit(self, provider: str, model: str, include_discovered: bool = True) -> Optional[int]:
+        raw = self.load_raw()
+        prov = (provider or "").strip().lower()
+        mod = (model or "").strip()
+        user_map = raw.get("model_context_limits", {})
+        if isinstance(user_map, dict):
+            for key in (f"{prov}:{mod}", mod):
+                val = parse_context_length(user_map.get(key))
+                if val:
+                    return val
+        if include_discovered:
+            disc_map = raw.get("discovered_context_limits", {})
+            if isinstance(disc_map, dict):
+                for key in (f"{prov}:{mod}", mod):
+                    val = parse_context_length(disc_map.get(key))
+                    if val:
+                        return val
+        return None
+
+    def set_model_context_limit(self, provider: str, model: str, context_length: int) -> None:
+        prov = (provider or "").strip().lower()
+        mod = (model or "").strip()
+        if not mod or context_length < 1024:
+            return
+        raw = self.load_raw()
+        limits = raw.get("model_context_limits", {})
+        if not isinstance(limits, dict):
+            limits = {}
+        limits[f"{prov}:{mod}"] = int(context_length)
+        limits[mod] = int(context_length)
+        raw["model_context_limits"] = limits
+        self.save_raw(raw)
+
+    def save_discovered_context_limits(self, provider: str, models: List[Dict[str, Any]]) -> None:
+        prov = (provider or "").strip().lower()
+        updates: Dict[str, int] = {}
+        for m in models:
+            mid = str(m.get("id") or "").strip()
+            ctx = parse_context_length(m.get("context_length"))
+            if mid and ctx:
+                updates[f"{prov}:{mid}"] = ctx
+                updates[mid] = ctx
+        if not updates:
+            return
+        raw = self.load_raw()
+        disc = raw.get("discovered_context_limits", {})
+        if not isinstance(disc, dict):
+            disc = {}
+        disc.update(updates)
+        raw["discovered_context_limits"] = disc
+        self.save_raw(raw)
+
+    def resolve_model_context_limit(self, provider: str, model: str, explicit_limit: int = 0) -> int:
+        if explicit_limit and explicit_limit >= 1024:
+            return int(explicit_limit)
+        saved = self.get_model_context_limit(provider, model, include_discovered=True)
+        if saved:
+            return saved
+        return infer_model_context_limit(provider, model)
 
     def set_provider_config(
         self,
@@ -401,7 +531,7 @@ def fetch_endpoint_models(
     except Exception as e:
         return [], f"Request failed querying {url}: {e}"
 
-    models: List[Dict[str, str]] = []
+    models: List[Dict[str, Any]] = []
     if prov == "gemini":
         for item in payload.get("models", []):
             methods = item.get("supportedGenerationMethods", [])
@@ -412,14 +542,21 @@ def fetch_endpoint_models(
                 in_lim = item.get("inputTokenLimit")
                 disp = item.get("displayName", "")
                 info = f"{disp}" + (f" · {in_lim // 1000}k ctx" if isinstance(in_lim, int) and in_lim >= 1000 else "")
-                models.append({"id": mid, "info": info.strip(" ·")})
+                entry: Dict[str, Any] = {"id": mid, "info": info.strip(" ·")}
+                if isinstance(in_lim, int) and in_lim >= 1024:
+                    entry["context_length"] = in_lim
+                models.append(entry)
     elif prov == "ollama":
         for item in payload.get("models", []):
             mid = str(item.get("name", ""))
             if mid:
                 det = item.get("details", {})
                 info = " · ".join(str(x) for x in (det.get("family"), det.get("parameter_size")) if x)
-                models.append({"id": mid, "info": info})
+                entry = {"id": mid, "info": info}
+                ctx = parse_context_length(item.get("context_length") or det.get("context_length"))
+                if ctx:
+                    entry["context_length"] = ctx
+                models.append(entry)
     else:
         items = payload.get("data", payload) if isinstance(payload, dict) else payload
         if isinstance(items, list):
@@ -428,14 +565,24 @@ def fetch_endpoint_models(
                     continue
                 mid = str(item.get("id") or item.get("name") or "")
                 if mid:
-                    ctx = item.get("context_length") or item.get("max_context_length")
+                    top_prov = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
+                    ctx = parse_context_length(
+                        item.get("context_length")
+                        or item.get("max_context_length")
+                        or item.get("max_model_len")
+                        or item.get("context_window")
+                        or top_prov.get("context_length")
+                    )
                     owner = item.get("owned_by") or item.get("display_name") or ""
-                    info = str(owner) + (f" · {int(ctx) // 1000}k ctx" if isinstance(ctx, int) and ctx >= 1000 else "")
-                    models.append({"id": mid, "info": info.strip(" ·")})
+                    info = str(owner) + (f" · {ctx // 1000}k ctx" if ctx and ctx >= 1000 else "")
+                    entry = {"id": mid, "info": info.strip(" ·")}
+                    if ctx:
+                        entry["context_length"] = ctx
+                    models.append(entry)
 
     # Deduplicate while sorting predictably
     seen = set()
-    unique: List[Dict[str, str]] = []
+    unique: List[Dict[str, Any]] = []
     for m in models:
         if m["id"] not in seen:
             seen.add(m["id"])

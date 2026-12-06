@@ -299,7 +299,7 @@ class AgentConfig:
     auto_compact: bool = True
     max_steps: int = 30
     max_cost_usd: float = 5.00
-    max_context_tokens: int = 128000
+    max_context_tokens: int = 0  # 0 = auto-resolve active model's context window
     custom_skills_path: Optional[str] = None
     api_base: Optional[str] = None
     api_key: Optional[str] = None

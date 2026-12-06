@@ -34,16 +34,17 @@ class AgentMemory:
         self,
         workspace: Path,
         session_id: Optional[str] = None,
-        max_context_tokens: int = 128000,
+        max_context_tokens: int = 262144,
     ):
         self.workspace = workspace.resolve()
         self.sessions_dir = self.workspace / ".frontier" / "sessions"
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        resolved_max = max_context_tokens if max_context_tokens and max_context_tokens > 0 else 262144
 
         self.session = SessionManager(
             session_id=session_id or f"fa_{uuid.uuid4().hex[:10]}",
             storage_dir=self.sessions_dir,
-            max_context_tokens=max_context_tokens,
+            max_context_tokens=resolved_max,
         )
         self.messages: List[LLMMessage] = []
         self.turn_evidence_sources: List[str] = []
@@ -57,6 +58,10 @@ class AgentMemory:
     @property
     def session_id(self) -> str:
         return self.session.session_id
+
+    def set_max_context_tokens(self, max_tokens: int) -> None:
+        """Dynamically update context budget ceiling to match active model's limit."""
+        self.session.budget.max_context_tokens = max(1, int(max_tokens))
 
     @property
     def context_usage_ratio(self) -> float:
@@ -122,7 +127,7 @@ class AgentMemory:
             return []
 
     def needs_compaction(self) -> bool:
-        return self.context_usage_ratio >= 0.72 or len(self.messages) > 48
+        return self.context_usage_ratio >= 0.80 or len(self.messages) > 48
 
     def compact(self, keep_recent: int = 8) -> int:
         """Collapse older tool messages & logs into a high-density state summary."""

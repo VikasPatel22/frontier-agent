@@ -72,12 +72,19 @@ class FrontierAgent:
             skills=self.skills,
         )
         self.router = CognitiveModelRouter(config=self.config, config_mgr=self.config_mgr)
+        initial_ctx_limit = self.config_mgr.resolve_model_context_limit(
+            self.router.active_provider,
+            self.router.active_model,
+            explicit_limit=self.config.max_context_tokens,
+        )
+        self.memory.set_max_context_tokens(initial_ctx_limit)
         self.planner = TaskDAGPlanner()
         self.loop = CognitiveLoop(
             config=self.config,
             router=self.router,
             tools=self.tools,
             memory=self.memory,
+            context_limit=initial_ctx_limit,
         )
 
         self.total_cost_usd: float = 0.0
@@ -133,6 +140,18 @@ class FrontierAgent:
 
     def set_model_adapter(self, adapter: BaseModelAdapter) -> None:
         self.router.set_custom_adapter(adapter)
+        self.sync_context_limit()
+
+    def sync_context_limit(self) -> int:
+        """Resolve active model's context length and sync AgentMemory + LoopCircuit 80% trigger."""
+        limit = self.config_mgr.resolve_model_context_limit(
+            self.router.active_provider,
+            self.router.active_model,
+            explicit_limit=self.config.max_context_tokens,
+        )
+        self.memory.set_max_context_tokens(limit)
+        self.loop.set_max_context_tokens(limit)
+        return limit
 
     def run(
         self,
@@ -143,6 +162,7 @@ class FrontierAgent:
         cancel_event: Optional[threading.Event] = None,
         steering_queue: Optional[queue.Queue] = None,
     ) -> TurnResult:
+        self.sync_context_limit()
         turn_num = len(self.memory.completed_turns) + 1
         cp = self.checkpoint_mgr.create_checkpoint(
             label=f"turn_{turn_num}: {prompt.strip()[:40]}",

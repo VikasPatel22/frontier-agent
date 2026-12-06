@@ -610,6 +610,65 @@ class TestFrontierAgentSuite(unittest.TestCase):
         turn_ok = agent2.run("Final summarize")
         self.assertEqual(turn_ok.final_answer, "Compacted and succeeded!")
 
+        # Per-model context limits persist in config.json and feed 80% threshold into LoopCircuit + auto-compact on budget hit
+        from frontieragent.config import infer_model_context_limit, parse_context_length
+
+        self.assertEqual(infer_model_context_limit("gemini", "gemini-3-flash"), 1_000_000)
+        self.assertEqual(infer_model_context_limit("custom", "glm-5.3-flash"), 1_000_000)
+        self.assertEqual(infer_model_context_limit("custom", "mistral-large-4"), 262_144)
+        self.assertEqual(parse_context_length("256k"), 256_000)
+        self.assertEqual(parse_context_length("1m"), 1_000_000)
+
+        self.cfg_mgr.set_model_context_limit("custom", "glm-5.3-flash", 1_000_000)
+        self.cfg_mgr.set_model_context_limit("custom", "mistral-large-4", 262_144)
+        self.cfg_mgr.set_model_context_limit("ollama", "qwen2.5-coder:7b", 32_768)
+
+        agent3 = FrontierAgent(
+            workspace=self.workspace,
+            config=self.cfg_mgr.load_config({"provider": "custom", "model": "glm-5.3-flash", "api_base": "http://localhost:8000/v1"}),
+            config_mgr=self.cfg_mgr,
+        )
+        self.assertEqual(agent3.memory.session.budget.max_context_tokens, 1_000_000)
+        self.assertEqual(agent3.loop.circuit.max_tokens, 800_000)
+
+        agent3.router.switch_model("ollama", "qwen2.5-coder:7b", persist=False)
+        agent3.sync_context_limit()
+        self.assertEqual(agent3.memory.session.budget.max_context_tokens, 32_768)
+        self.assertEqual(agent3.loop.circuit.max_tokens, int(32_768 * 0.80))
+
+        # Trigger LoopCircuit 80% token budget on a 32K model -> auto-compacts cleanly without Token budget exceeded interventions
+        (self.workspace / "sample.py").write_text("x = 1\n", encoding="utf8")
+        for idx in range(5):
+            agent3.memory.add_message(LLMMessage(role="user", content=f"prior user {idx} " + ("word " * 120)))
+            agent3.memory.add_message(LLMMessage(role="assistant", content=f"prior reply {idx}"))
+
+        class _BudgetTriggerAdapter(BaseModelAdapter):
+            provider_name = "ollama"
+
+            def __init__(self) -> None:
+                super().__init__(model="qwen2.5-coder:7b", api_key="", api_base="http://localhost:11434")
+                self.calls = 0
+
+            def chat(self, messages, tools=None, effort=None, temperature=0.2) -> ModelResponse:
+                self.calls += 1
+                if self.calls == 1:
+                    return ModelResponse(
+                        tool_calls=[
+                            ToolCallRequest(id="tc_1", name="read_file", arguments={"path": "sample.py"}),
+                            ToolCallRequest(id="tc_2", name="list_dir", arguments={}),
+                        ],
+                        prompt_tokens=28_000,
+                        completion_tokens=200,
+                    )
+                return ModelResponse(content="Finished cleanly after compaction.", prompt_tokens=1_200, completion_tokens=50)
+
+        statuses: List[str] = []
+        agent3.set_model_adapter(_BudgetTriggerAdapter())
+        turn_budget = agent3.run("Inspect sample", status_cb=lambda kind, msg: statuses.append(f"{kind}:{msg}"))
+        self.assertEqual(turn_budget.final_answer, "Finished cleanly after compaction.")
+        self.assertTrue(any("compact:" in s for s in statuses))
+        self.assertEqual([i for i in turn_budget.interventions if "Token budget exceeded" in i], [])
+
     # 11. UI Rendering: Logo, MarkdownPlus Tables/Diagrams/Links, Action Coalescer & Middle Elision
     def test_ui_logo_markdown_plus_and_coalescer(self) -> None:
         logo = render_halfblock_logo()

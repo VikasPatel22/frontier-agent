@@ -21,9 +21,11 @@ from .config import (
     DEFAULT_BASES,
     DEFAULT_MODELS,
     fetch_endpoint_models,
+    format_context_length,
     initialize_frontier_md,
     list_ollama_models,
     mask_secret,
+    parse_context_length,
     probe_ollama,
 )
 from .core.agent import FrontierAgent
@@ -85,6 +87,8 @@ def _fetch_and_pick_model(
     def _query_and_filter() -> List[Dict[str, Any]]:
         print(style(f"  Querying models from {provider} ({base or 'default'})...", fg=cockpit.theme.info))
         models, err = fetch_endpoint_models(provider=provider, api_key=key, api_base=base)
+        if models:
+            cfg_mgr.save_discovered_context_limits(provider, models)
         if err:
             print(style(f"  ! Could not list models from endpoint: {err}", fg=cockpit.theme.warning))
         elif not models:
@@ -131,6 +135,47 @@ def _fetch_and_pick_model(
     filtered = _query_and_filter()
     default_id = current_model or (filtered[0]["id"] if filtered else DEFAULT_MODELS.get(provider, ""))
     return default_id or None
+
+
+def _choose_model_context_length(
+    cfg_mgr: ConfigManager,
+    cockpit: AgentCockpit,
+    provider: str,
+    model: str,
+    only_if_unset: bool = False,
+) -> int:
+    """Let user pick or confirm per-model context length (32K/64K/128K/256K/512K/1M/Custom)."""
+    saved_user = cfg_mgr.get_model_context_limit(provider, model, include_discovered=False)
+    if only_if_unset and saved_user:
+        return saved_user
+
+    default_ctx = cfg_mgr.resolve_model_context_limit(provider, model)
+    if not sys.stdin.isatty():
+        return default_ctx
+
+    presets: List[Tuple[str, Optional[int]]] = [
+        (f"Auto / Detected ({format_context_length(default_ctx)})", default_ctx),
+        ("32K   (32,768 tokens)", 32_768),
+        ("64K   (65,536 tokens)", 65_536),
+        ("128K  (131,072 tokens)", 131_072),
+        ("256K  (262,144 tokens)", 262_144),
+        ("512K  (524,288 tokens)", 524_288),
+        ("1M    (1,000,000 tokens)", 1_000_000),
+        ("Custom (enter exact token count, e.g. 200k or 2000000)", None),
+    ]
+    labels = [style(lbl, fg=cockpit.theme.subheads if val is not None else cockpit.theme.dim) for lbl, val in presets]
+    with cockpit.alt_screen():
+        idx = cockpit.select_menu(f"Context Length for {model} (80% auto-compaction trigger)", labels, default_index=0)
+        if idx is None:
+            return default_ctx
+        chosen_val = presets[idx][1]
+        if chosen_val is None:
+            raw_in = cockpit.tui.input("Enter context length (e.g. 32k, 256k, 1m, 262144)", default=str(default_ctx))
+            parsed = parse_context_length(raw_in)
+            chosen_val = parsed if parsed else default_ctx
+
+    cfg_mgr.set_model_context_limit(provider, model, chosen_val)
+    return chosen_val
 
 
 def _run_provider_wizard(
@@ -202,6 +247,7 @@ def _run_provider_wizard(
         print(style("  Cancelled provider setup.\n", fg=cockpit.theme.warning))
         return False
 
+    chosen_ctx = _choose_model_context_length(cfg_mgr, cockpit, prov, chosen_model, only_if_unset=False)
     cfg_mgr.set_provider_config(
         provider=prov,
         api_key=new_key,
@@ -217,10 +263,12 @@ def _run_provider_wizard(
             api_key=new_key,
             persist=True,
         )
+        agent.sync_context_limit()
 
     eff_base = cfg_mgr.resolve_api_base(prov, new_base)
     print(style(f"\n  ✓ Active Provider: {prov} ({eff_base or 'default'})", fg=cockpit.theme.success, bold=True))
-    print(style(f"  ✓ Active Model:    {chosen_model}\n", fg=cockpit.theme.success, bold=True))
+    print(style(f"  ✓ Active Model:    {chosen_model}", fg=cockpit.theme.success, bold=True))
+    print(style(f"  ✓ Context Limit:   {format_context_length(chosen_ctx)} (auto-compact @ 80%)\n", fg=cockpit.theme.success, bold=True))
     return True
 
 
@@ -477,6 +525,8 @@ def handle_slash_command(
         base = agent.config_mgr.resolve_api_base(prov, agent.config.api_base)
         print(style(f"  Fetching live model catalog from {prov} ({base or 'default'})...", fg=cockpit.theme.info))
         models, err = fetch_endpoint_models(prov, api_key=key, api_base=base)
+        if models:
+            agent.config_mgr.save_discovered_context_limits(prov, models)
         if err:
             print(style(f"  ! {err}\n", fg=cockpit.theme.warning))
         else:
@@ -502,8 +552,10 @@ def handle_slash_command(
                 current_model=agent.router.active_model,
             )
             if picked:
+                _choose_model_context_length(agent.config_mgr, cockpit, prov, picked, only_if_unset=False)
                 agent.router.switch_model(prov, model=picked)
-                print(style(f"  ✓ Switched to {agent.router.active_provider}:{agent.router.active_model}\n", fg=cockpit.theme.success))
+                ctx_lim = agent.sync_context_limit()
+                print(style(f"  ✓ Switched to {agent.router.active_provider}:{agent.router.active_model} ({format_context_length(ctx_lim)}, auto-compact @ 80%)\n", fg=cockpit.theme.success))
         elif ":" in arg:
             # Handle both `provider:model` and Ollama tags like `qwen2.5:14b` when left half is a known provider
             head, tail = arg.split(":", 1)
@@ -511,7 +563,9 @@ def handle_slash_command(
                 agent.router.switch_model(head.lower(), tail)
             else:
                 agent.router.switch_model(agent.router.active_provider, arg)
-            print(style(f"  ✓ Switched to {agent.router.active_provider}:{agent.router.active_model}\n", fg=cockpit.theme.success))
+            _choose_model_context_length(agent.config_mgr, cockpit, agent.router.active_provider, agent.router.active_model, only_if_unset=True)
+            ctx_lim = agent.sync_context_limit()
+            print(style(f"  ✓ Switched to {agent.router.active_provider}:{agent.router.active_model} ({format_context_length(ctx_lim)})\n", fg=cockpit.theme.success))
         elif arg.lower() in ALL_PROVIDERS:
             prov_t = arg.lower()
             if prov_t not in ("ollama", "custom") and not agent.config_mgr.resolve_api_key(prov_t) and sys.stdin.isatty():
@@ -519,15 +573,20 @@ def handle_slash_command(
                 if sec:
                     agent.config_mgr.set_provider_config(provider=prov_t, api_key=sec, set_default=False)
             picked = _fetch_and_pick_model(cfg_mgr=agent.config_mgr, cockpit=cockpit, provider=prov_t)
+            if picked:
+                _choose_model_context_length(agent.config_mgr, cockpit, prov_t, picked, only_if_unset=False)
             agent.router.switch_model(prov_t, model=picked)
-            print(style(f"  ✓ Switched to {agent.router.active_provider}:{agent.router.active_model}\n", fg=cockpit.theme.success))
+            ctx_lim = agent.sync_context_limit()
+            print(style(f"  ✓ Switched to {agent.router.active_provider}:{agent.router.active_model} ({format_context_length(ctx_lim)})\n", fg=cockpit.theme.success))
         else:
             prov = agent.router.active_provider
             if prov == "unconfigured":
                 print(style("  ! Choose provider first with `/provider` or pass `/model provider:model_id`.\n", fg=cockpit.theme.warning))
                 return True, None
             agent.router.switch_model(prov, model=arg)
-            print(style(f"  ✓ Switched to {agent.router.active_provider}:{agent.router.active_model}\n", fg=cockpit.theme.success))
+            _choose_model_context_length(agent.config_mgr, cockpit, prov, agent.router.active_model, only_if_unset=True)
+            ctx_lim = agent.sync_context_limit()
+            print(style(f"  ✓ Switched to {agent.router.active_provider}:{agent.router.active_model} ({format_context_length(ctx_lim)})\n", fg=cockpit.theme.success))
         return True, None
 
     if cmd == "/skills":
@@ -820,6 +879,15 @@ def handle_slash_command(
         return True, None
 
     if cmd == "/context":
+        if arg:
+            parsed = parse_context_length(arg)
+            if parsed:
+                agent.config_mgr.set_model_context_limit(agent.router.active_provider, agent.router.active_model, parsed)
+                new_lim = agent.sync_context_limit()
+                print(style(f"  ✓ Set context limit for {agent.router.active_model} to {format_context_length(new_lim)} (auto-compact @ {int(new_lim * 0.80):,}).\n", fg=cockpit.theme.success))
+            else:
+                print(style(f"  ! Invalid context limit '{arg}'. Try 32k, 64k, 128k, 256k, 512k, 1m, or exact tokens.\n", fg=cockpit.theme.warning))
+            return True, None
         from frontierharness import TokenBudget
         sys_len = len(agent.memory.messages[0].content) if agent.memory.messages else 0
         conv_len = sum(len(m.content) + len(m.thought or "") for m in agent.memory.messages[1:])
@@ -831,6 +899,7 @@ def handle_slash_command(
         rows = [
             "| Segment | Count / Size | Est. Tokens |",
             "| :--- | :--- | :--- |",
+            f"| Active model ceiling | `{agent.router.active_model}` | {format_context_length(max_tok)} (compact @ {int(max_tok * 0.80):,}) |",
             f"| System prompt + skills | {sys_len:,} chars | ~{est_sys:,} |",
             f"| Conversation history | {max(0, len(agent.memory.messages) - 1)} messages | ~{est_conv:,} |",
             f"| Total budget usage | {pct}% of {max_tok:,} | ~{est_sys + est_conv:,} |",

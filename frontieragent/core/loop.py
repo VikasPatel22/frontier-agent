@@ -42,24 +42,33 @@ class CognitiveLoop:
         router: CognitiveModelRouter,
         tools: UnifiedToolRegistry,
         memory: AgentMemory,
+        context_limit: int = 262144,
     ):
         self.config = config
         self.router = router
         self.tools = tools
         self.memory = memory
+        self.context_limit = max(1024, int(context_limit or config.max_context_tokens or 262144))
         self.ground_verifier = GroundVerifier(grounding_threshold=config.grounding_threshold)
         self.circuit = CircuitBreaker(
             max_steps=config.max_steps,
             max_cost_usd=config.max_cost_usd,
-            max_tokens=config.max_context_tokens,
+            max_tokens=self._compaction_token_trigger(),
             on_trip="intervene",
         )
+
+    def _compaction_token_trigger(self) -> int:
+        return max(1024, int(self.context_limit * 0.80))
+
+    def set_max_context_tokens(self, limit: int) -> None:
+        self.context_limit = max(1024, int(limit))
+        self.circuit.max_tokens = self._compaction_token_trigger()
 
     def reset_circuit(self) -> None:
         self.circuit = CircuitBreaker(
             max_steps=self.config.max_steps,
             max_cost_usd=self.config.max_cost_usd,
-            max_tokens=self.config.max_context_tokens,
+            max_tokens=self._compaction_token_trigger(),
             on_trip="intervene",
         )
 
@@ -191,7 +200,9 @@ class CognitiveLoop:
                 break
 
             # Execute requested tool calls
-            for tc in llm_resp.tool_calls:
+            step_tokens = llm_resp.prompt_tokens + llm_resp.completion_tokens
+            step_cost = llm_resp.cost_usd
+            for tc_idx, tc in enumerate(llm_resp.tool_calls):
                 if cancel_event and cancel_event.is_set():
                     result.cancelled = True
                     result.final_answer = "Turn cancelled by user (ESC)."
@@ -229,17 +240,30 @@ class CognitiveLoop:
                     )
                 )
 
-                # Feed step into LoopCircuit governor
+                # Feed step into LoopCircuit governor (count LLM response tokens/cost once per step)
                 intervention = self.circuit.record(
                     tool_name=tc.name,
                     arguments=tc.arguments,
                     result=out if ok else None,
                     error=err if not ok else None,
-                    cost_usd=llm_resp.cost_usd,
-                    tokens_used=llm_resp.prompt_tokens + llm_resp.completion_tokens,
+                    cost_usd=step_cost if tc_idx == 0 else 0.0,
+                    tokens_used=step_tokens if tc_idx == 0 else 0,
                 )
                 if intervention.should_trip or intervention.is_warning:
-                    result.interventions.append(intervention.reason)
+                    reason = intervention.reason or ""
+                    if "Token budget exceeded" in reason and self.config.auto_compact:
+                        compacted_n = self.memory.compact(keep_recent=4)
+                        if compacted_n == 0:
+                            compacted_n = self.memory.compact(keep_recent=2)
+                        self.circuit._total_tokens = 0
+                        self.circuit._state = CircuitState.CLOSED
+                        if status_cb:
+                            status_cb(
+                                "compact",
+                                f"Token budget reached ({self.circuit.max_tokens:,} = 80% of {self.context_limit:,}) — compacted {compacted_n} messages and continuing...",
+                            )
+                        continue
+                    result.interventions.append(reason)
                     if intervention.recovery_prompt:
                         self.memory.add_message(
                             LLMMessage(role="user", content=f"[LoopCircuit Intervention]\n{intervention.recovery_prompt}")
@@ -248,7 +272,7 @@ class CognitiveLoop:
                         result.circuit_tripped = True
                         result.final_answer = (
                             llm_resp.content
-                            or f"Stopped safely by LoopCircuit governor: {intervention.reason}"
+                            or f"Stopped safely by LoopCircuit governor: {reason}"
                         )
                         break
 
