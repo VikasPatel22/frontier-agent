@@ -238,7 +238,7 @@ class ConfigManager:
             enable_grounding=bool(merged.get("enable_grounding", True)),
             grounding_threshold=float(merged.get("grounding_threshold", 0.65)),
             auto_compact=bool(merged.get("auto_compact", True)),
-            max_steps=int(merged.get("max_steps", 30)),
+            max_steps=int(merged.get("max_steps", 60)),
             max_cost_usd=float(merged.get("max_cost_usd", 5.00)),
             max_context_tokens=int(merged.get("max_context_tokens") or 0),
             custom_skills_path=merged.get("custom_skills_path"),
@@ -310,6 +310,12 @@ class ConfigManager:
         limits[f"{prov}:{mod}"] = int(context_length)
         limits[mod] = int(context_length)
         raw["model_context_limits"] = limits
+        self.save_raw(raw)
+
+    def set_max_steps(self, max_steps: int) -> None:
+        val = max(1, int(max_steps))
+        raw = self.load_raw()
+        raw["max_steps"] = val
         self.save_raw(raw)
 
     def save_discovered_context_limits(self, provider: str, models: List[Dict[str, Any]]) -> None:

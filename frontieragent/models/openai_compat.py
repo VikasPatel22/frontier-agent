@@ -5,10 +5,17 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ..types import EffortLevel, LLMMessage, ModelResponse, ToolCallRequest
-from .base import BaseModelAdapter, ModelProviderError, estimate_cost_usd, post_json, split_think_tags
+from .base import (
+    BaseModelAdapter,
+    ModelProviderError,
+    estimate_cost_usd,
+    post_json,
+    split_think_tags,
+    stream_json_events,
+)
 
 
 PROVIDER_DEFAULT_BASES: Dict[str, str] = {
@@ -22,6 +29,8 @@ PROVIDER_DEFAULT_BASES: Dict[str, str] = {
 
 class OpenAICompatAdapter(BaseModelAdapter):
     """Calls any OpenAI-compatible /chat/completions endpoint using pure stdlib."""
+
+    supports_stream_callbacks: bool = True
 
     def __init__(
         self,
@@ -40,6 +49,8 @@ class OpenAICompatAdapter(BaseModelAdapter):
         tools: Optional[List[Dict[str, Any]]] = None,
         effort: EffortLevel = EffortLevel.HIGH,
         temperature: float = 0.2,
+        status_cb: Optional[Callable[[str, str], None]] = None,
+        cancel_event: Optional[Any] = None,
     ) -> ModelResponse:
         if not self.api_key and (
             self.provider_name in ("openai", "openrouter", "deepseek", "groq")
@@ -125,15 +136,100 @@ class OpenAICompatAdapter(BaseModelAdapter):
 
         base_clean = self.api_base.rstrip("/")
         url = base_clean if base_clean.endswith("/chat/completions") else f"{base_clean}/chat/completions"
+        if status_cb is not None:
+            payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
+
         t0 = time.perf_counter()
+        stream_content_parts: List[str] = []
+        stream_thought_parts: List[str] = []
+        stream_tc_map: Dict[int, Dict[str, Any]] = {}
+        stream_usage: Dict[str, Any] = {}
+        stream_finish_reason = "stop"
+        last_phase = ""
+
+        def _emit_phase(phase: str, label: str) -> None:
+            nonlocal last_phase
+            if status_cb is not None and phase != last_phase:
+                last_phase = phase
+                status_cb(phase, label)
+
+        def _on_sse(evt: Dict[str, Any]) -> None:
+            nonlocal stream_finish_reason
+            usage_blk = evt.get("usage")
+            if isinstance(usage_blk, dict) and usage_blk:
+                stream_usage.update(usage_blk)
+            ch_list = evt.get("choices") or []
+            if not ch_list:
+                return
+            ch0 = ch_list[0]
+            if ch0.get("finish_reason"):
+                stream_finish_reason = str(ch0.get("finish_reason"))
+            delta = ch0.get("delta") or {}
+            if not isinstance(delta, dict):
+                return
+
+            r_chunk = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thought") or ""
+            if r_chunk:
+                stream_thought_parts.append(str(r_chunk))
+                _emit_phase("thinking", f"Reasoning ({self.model})...")
+
+            tc_deltas = delta.get("tool_calls") or []
+            if tc_deltas:
+                _emit_phase("drafting", "Drafting tool call...")
+                for tc_d in tc_deltas:
+                    idx = int(tc_d.get("index", 0))
+                    entry = stream_tc_map.setdefault(idx, {"id": "", "name": "", "arg_parts": []})
+                    if tc_d.get("id"):
+                        entry["id"] = str(tc_d["id"])
+                    fn_d = tc_d.get("function") or {}
+                    if fn_d.get("name"):
+                        entry["name"] += str(fn_d["name"])
+                    if fn_d.get("arguments") is not None:
+                        entry["arg_parts"].append(str(fn_d["arguments"]))
+
+            c_val = delta.get("content")
+            if isinstance(c_val, list):
+                c_chunk = "".join(
+                    str(b.get("text", "")) if isinstance(b, dict) else str(b)
+                    for b in c_val
+                )
+            else:
+                c_chunk = str(c_val or "")
+            if c_chunk:
+                stream_content_parts.append(c_chunk)
+                joined = "".join(stream_content_parts)
+                if "<think>" in joined and "</think>" not in joined:
+                    _emit_phase("thinking", f"Reasoning ({self.model})...")
+                else:
+                    _emit_phase("generating", "Generating...")
+
+        def _send(req_payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            if status_cb is not None and req_payload.get("stream"):
+                return stream_json_events(
+                    url,
+                    req_payload,
+                    headers=headers,
+                    on_event=_on_sse,
+                    cancel_event=cancel_event,
+                )
+            return post_json(url, req_payload, headers=headers)
+
         try:
-            raw = post_json(url, payload, headers=headers)
+            raw = _send(payload)
         except ModelProviderError as exc:
-            # Compatibility fallback for custom/reasoning endpoints that reject optional params (temperature, tool_choice, tools)
+            # Compatibility fallback for custom/reasoning endpoints that reject optional params (temperature, tool_choice, tools, stream)
             if exc.status_code == 400:
                 msg_l = str(exc).lower()
                 retry_payload = dict(payload)
                 changed = False
+                if "stream_options" in msg_l and "stream_options" in retry_payload:
+                    retry_payload.pop("stream_options", None)
+                    changed = True
+                if "stream" in msg_l and "stream" in retry_payload:
+                    retry_payload.pop("stream", None)
+                    retry_payload.pop("stream_options", None)
+                    changed = True
                 if "temperature" in msg_l and "temperature" in retry_payload:
                     retry_payload.pop("temperature", None)
                     changed = True
@@ -148,12 +244,50 @@ class OpenAICompatAdapter(BaseModelAdapter):
                     retry_payload.pop("tool_choice", None)
                     changed = True
                 if changed:
-                    raw = post_json(url, retry_payload, headers=headers)
+                    stream_content_parts.clear()
+                    stream_thought_parts.clear()
+                    stream_tc_map.clear()
+                    raw = _send(retry_payload)
                 else:
                     raise
             else:
                 raise
         latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        if raw is None:
+            raw_content = "".join(stream_content_parts)
+            reasoning_content = "".join(stream_thought_parts)
+            tag_thought, cleaned_content = split_think_tags(raw_content)
+            thought = reasoning_content or tag_thought
+            tool_calls: List[ToolCallRequest] = []
+            for idx in sorted(stream_tc_map.keys()):
+                entry = stream_tc_map[idx]
+                raw_args = "".join(entry["arg_parts"]) or "{}"
+                try:
+                    parsed_args = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    parsed_args = {}
+                tool_calls.append(
+                    ToolCallRequest(
+                        id=entry["id"] or f"oai_{uuid.uuid4().hex[:8]}",
+                        name=entry["name"],
+                        arguments=parsed_args if isinstance(parsed_args, dict) else {},
+                    )
+                )
+            p_tok = int(stream_usage.get("prompt_tokens", 0))
+            c_tok = int(stream_usage.get("completion_tokens", 0))
+            return ModelResponse(
+                content=cleaned_content,
+                thought=thought,
+                tool_calls=tool_calls,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                cost_usd=estimate_cost_usd(self.model, p_tok, c_tok, self.provider_name),
+                latency_ms=latency_ms,
+                model=self.model,
+                provider=self.provider_name,
+                finish_reason=stream_finish_reason,
+            )
 
         choices = raw.get("choices", [])
         if not choices:

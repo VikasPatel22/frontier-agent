@@ -297,7 +297,7 @@ class AgentConfig:
     enable_grounding: bool = True
     grounding_threshold: float = 0.65
     auto_compact: bool = True
-    max_steps: int = 30
+    max_steps: int = 60
     max_cost_usd: float = 5.00
     max_context_tokens: int = 0  # 0 = auto-resolve active model's context window
     custom_skills_path: Optional[str] = None

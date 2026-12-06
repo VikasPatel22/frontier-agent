@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ..types import EffortLevel, LLMMessage, ModelResponse, ToolCallRequest
-from .base import BaseModelAdapter, ModelProviderError, estimate_cost_usd, post_json
+from .base import (
+    BaseModelAdapter,
+    ModelProviderError,
+    estimate_cost_usd,
+    post_json,
+    stream_json_events,
+)
 
 
 _ANTHROPIC_THINK_BUDGETS: Dict[EffortLevel, int] = {
@@ -22,6 +28,7 @@ class AnthropicAdapter(BaseModelAdapter):
     """Calls Anthropic /v1/messages with native tool_use, extended thinking, and vision blocks."""
 
     provider_name = "anthropic"
+    supports_stream_callbacks = True
 
     def __init__(
         self,
@@ -37,6 +44,8 @@ class AnthropicAdapter(BaseModelAdapter):
         tools: Optional[List[Dict[str, Any]]] = None,
         effort: EffortLevel = EffortLevel.HIGH,
         temperature: float = 0.2,
+        status_cb: Optional[Callable[[str, str], None]] = None,
+        cancel_event: Optional[Any] = None,
     ) -> ModelResponse:
         if not self.api_key:
             raise ModelProviderError("Missing ANTHROPIC_API_KEY for Anthropic provider.", retryable=False)
@@ -137,9 +146,101 @@ class AnthropicAdapter(BaseModelAdapter):
             "anthropic-version": "2023-06-01",
         }
         url = f"{self.api_base.rstrip('/')}/messages"
+        if status_cb is not None:
+            payload["stream"] = True
+
         t0 = time.perf_counter()
-        raw = post_json(url, payload, headers=headers)
+        stream_text_chunks: List[str] = []
+        stream_thought_chunks: List[str] = []
+        stream_blocks: Dict[int, Dict[str, Any]] = {}
+        stream_p_tok = 0
+        stream_c_tok = 0
+        stream_stop = "end_turn"
+        last_phase = ""
+
+        def _emit_phase(phase: str, label: str) -> None:
+            nonlocal last_phase
+            if status_cb is not None and phase != last_phase:
+                last_phase = phase
+                status_cb(phase, label)
+
+        def _on_sse(evt: Dict[str, Any]) -> None:
+            nonlocal stream_p_tok, stream_c_tok, stream_stop
+            etype = evt.get("type", "")
+            if etype == "message_start":
+                msg = evt.get("message") or {}
+                stream_p_tok = int((msg.get("usage") or {}).get("input_tokens", stream_p_tok))
+            elif etype == "content_block_start":
+                idx = int(evt.get("index", 0))
+                blk = evt.get("content_block") or {}
+                btype = blk.get("type", "")
+                if btype == "thinking":
+                    _emit_phase("thinking", f"Reasoning ({self.model})...")
+                elif btype == "tool_use":
+                    _emit_phase("drafting", "Drafting tool call...")
+                    stream_blocks[idx] = {
+                        "id": blk.get("id") or f"ant_{uuid.uuid4().hex[:8]}",
+                        "name": blk.get("name", ""),
+                        "arg_parts": [],
+                    }
+                elif btype == "text":
+                    _emit_phase("generating", "Generating...")
+            elif etype == "content_block_delta":
+                idx = int(evt.get("index", 0))
+                delta = evt.get("delta") or {}
+                dtype = delta.get("type", "")
+                if dtype == "thinking_delta":
+                    _emit_phase("thinking", f"Reasoning ({self.model})...")
+                    stream_thought_chunks.append(delta.get("thinking", ""))
+                elif dtype == "text_delta":
+                    _emit_phase("generating", "Generating...")
+                    stream_text_chunks.append(delta.get("text", ""))
+                elif dtype == "input_json_delta":
+                    _emit_phase("drafting", "Drafting tool call...")
+                    if idx in stream_blocks:
+                        stream_blocks[idx]["arg_parts"].append(delta.get("partial_json", ""))
+            elif etype == "message_delta":
+                u = evt.get("usage") or {}
+                stream_c_tok = int(u.get("output_tokens", stream_c_tok))
+                d = evt.get("delta") or {}
+                if d.get("stop_reason"):
+                    stream_stop = str(d["stop_reason"])
+
+        if status_cb is not None:
+            raw = stream_json_events(url, payload, headers=headers, on_event=_on_sse, cancel_event=cancel_event)
+        else:
+            raw = post_json(url, payload, headers=headers)
         latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        if raw is None:
+            import json as _json
+            stream_tcs: List[ToolCallRequest] = []
+            for idx in sorted(stream_blocks.keys()):
+                b = stream_blocks[idx]
+                raw_json = "".join(b["arg_parts"]) or "{}"
+                try:
+                    parsed = _json.loads(raw_json)
+                except _json.JSONDecodeError:
+                    parsed = {}
+                stream_tcs.append(
+                    ToolCallRequest(
+                        id=b["id"],
+                        name=b["name"],
+                        arguments=parsed if isinstance(parsed, dict) else {},
+                    )
+                )
+            return ModelResponse(
+                content="".join(stream_text_chunks).strip(),
+                thought="".join(stream_thought_chunks).strip(),
+                tool_calls=stream_tcs,
+                prompt_tokens=stream_p_tok,
+                completion_tokens=stream_c_tok,
+                cost_usd=estimate_cost_usd(self.model, stream_p_tok, stream_c_tok, self.provider_name),
+                latency_ms=latency_ms,
+                model=self.model,
+                provider=self.provider_name,
+                finish_reason=stream_stop,
+            )
 
         text_chunks: List[str] = []
         thought_chunks: List[str] = []

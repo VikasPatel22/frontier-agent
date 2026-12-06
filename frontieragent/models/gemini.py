@@ -5,10 +5,16 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ..types import EffortLevel, LLMMessage, ModelResponse, ToolCallRequest
-from .base import BaseModelAdapter, ModelProviderError, estimate_cost_usd, post_json
+from .base import (
+    BaseModelAdapter,
+    ModelProviderError,
+    estimate_cost_usd,
+    post_json,
+    stream_json_events,
+)
 
 
 _GEMINI_EFFORT_BUDGETS: Dict[EffortLevel, int] = {
@@ -23,6 +29,7 @@ class GeminiAdapter(BaseModelAdapter):
     """Calls Gemini Developer REST API with native function calling, vision, and thought extraction."""
 
     provider_name = "gemini"
+    supports_stream_callbacks = True
 
     def __init__(
         self,
@@ -38,6 +45,8 @@ class GeminiAdapter(BaseModelAdapter):
         tools: Optional[List[Dict[str, Any]]] = None,
         effort: EffortLevel = EffortLevel.HIGH,
         temperature: float = 0.2,
+        status_cb: Optional[Callable[[str, str], None]] = None,
+        cancel_event: Optional[Any] = None,
     ) -> ModelResponse:
         if not self.api_key:
             raise ModelProviderError("Missing GEMINI_API_KEY for Gemini provider.", retryable=False)
@@ -127,9 +136,79 @@ class GeminiAdapter(BaseModelAdapter):
             payload["tools"] = [{"functionDeclarations": declarations}]
 
         url = f"{self.api_base.rstrip('/')}/models/{self.model}:generateContent?key={self.api_key}"
+        stream_url = f"{self.api_base.rstrip('/')}/models/{self.model}:streamGenerateContent?alt=sse&key={self.api_key}"
         t0 = time.perf_counter()
-        raw = post_json(url, payload)
+
+        stream_text_chunks: List[str] = []
+        stream_thought_chunks: List[str] = []
+        stream_tool_calls: List[ToolCallRequest] = []
+        stream_p_tok = 0
+        stream_c_tok = 0
+        stream_finish = "STOP"
+        last_phase = ""
+
+        def _emit_phase(phase: str, label: str) -> None:
+            nonlocal last_phase
+            if status_cb is not None and phase != last_phase:
+                last_phase = phase
+                status_cb(phase, label)
+
+        def _on_sse(evt: Dict[str, Any]) -> None:
+            nonlocal stream_p_tok, stream_c_tok, stream_finish
+            u = evt.get("usageMetadata") or {}
+            if u:
+                stream_p_tok = int(u.get("promptTokenCount", stream_p_tok))
+                stream_c_tok = int(u.get("candidatesTokenCount", 0)) + int(u.get("thoughtsTokenCount", 0))
+            cands = evt.get("candidates") or []
+            if not cands:
+                return
+            c0 = cands[0]
+            if c0.get("finishReason"):
+                stream_finish = str(c0.get("finishReason"))
+            for p in c0.get("content", {}).get("parts", []):
+                if "functionCall" in p:
+                    _emit_phase("drafting", "Drafting tool call...")
+                    fc = p["functionCall"]
+                    stream_tool_calls.append(
+                        ToolCallRequest(
+                            id=f"gem_{uuid.uuid4().hex[:8]}",
+                            name=fc.get("name", ""),
+                            arguments=fc.get("args", {}) or {},
+                        )
+                    )
+                elif p.get("thought") and "text" in p:
+                    _emit_phase("thinking", f"Reasoning ({self.model})...")
+                    stream_thought_chunks.append(p["text"])
+                elif "text" in p:
+                    _emit_phase("generating", "Generating...")
+                    stream_text_chunks.append(p["text"])
+
+        raw: Optional[Dict[str, Any]]
+        if status_cb is not None:
+            try:
+                raw = stream_json_events(stream_url, payload, on_event=_on_sse, cancel_event=cancel_event)
+            except ModelProviderError as exc:
+                if exc.status_code in (400, 404):
+                    raw = post_json(url, payload)
+                else:
+                    raise
+        else:
+            raw = post_json(url, payload)
         latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        if raw is None:
+            return ModelResponse(
+                content="".join(stream_text_chunks).strip(),
+                thought="".join(stream_thought_chunks).strip(),
+                tool_calls=stream_tool_calls,
+                prompt_tokens=stream_p_tok,
+                completion_tokens=stream_c_tok,
+                cost_usd=estimate_cost_usd(self.model, stream_p_tok, stream_c_tok, self.provider_name),
+                latency_ms=latency_ms,
+                model=self.model,
+                provider=self.provider_name,
+                finish_reason=stream_finish,
+            )
 
         candidates = raw.get("candidates", [])
         if not candidates:

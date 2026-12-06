@@ -641,6 +641,21 @@ def handle_slash_command(
             print(cockpit.md.render("\n".join(rows)))
         return True, None
 
+    if cmd == "/steps":
+        if not arg:
+            print(style(f"  Current max steps per turn: {agent.config.max_steps} (usage: /steps <n>)\n", fg=cockpit.theme.info))
+            return True, None
+        try:
+            n_steps = max(1, min(500, int(arg.strip())))
+        except ValueError:
+            print(style(f"  ! Invalid step count '{arg}'. Pass an integer like `/steps 60`.\n", fg=cockpit.theme.warning))
+            return True, None
+        agent.config.max_steps = n_steps
+        agent.loop.circuit.max_steps = n_steps
+        agent.config_mgr.set_max_steps(n_steps)
+        print(style(f"  ✓ Max steps per turn set to {n_steps} (saved).\n", fg=cockpit.theme.success))
+        return True, None
+
     if cmd == "/theme":
         if arg in THEMES:
             cockpit.set_theme(arg)
@@ -984,6 +999,8 @@ def _collect_cli_overrides(args: argparse.Namespace, default_mode: Optional[str]
         overrides["theme"] = args.theme
     if getattr(args, "mode", None):
         overrides["mode"] = args.mode
+    if getattr(args, "max_steps", None):
+        overrides["max_steps"] = max(1, int(args.max_steps))
     if getattr(args, "sandbox", None) == "docker":
         overrides["use_docker"] = True
     return overrides
@@ -1323,6 +1340,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", help="Explicit model identifier")
     parser.add_argument("--base-url", help="Custom API base URL override")
     parser.add_argument("--mode", choices=["safe", "auto", "plan", "yolo"], help="Autonomy mode")
+    parser.add_argument("--max-steps", type=int, default=argparse.SUPPRESS, help="Maximum steps per turn (default: 60)")
     parser.add_argument("--theme", choices=list(THEMES.keys()), help="Cockpit color theme")
     parser.add_argument("--sandbox", choices=["local", "docker"], default="local", help="Shell sandbox target")
     parser.add_argument("--attach", nargs="+", default=argparse.SUPPRESS, help="Attach image, audio, video, or PDF files")

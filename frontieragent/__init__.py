@@ -31,7 +31,7 @@ from .models.router import CognitiveModelRouter
 from .tools.registry import UnifiedToolRegistry
 from .ui.cockpit import AgentCockpit
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 __author__ = "FrontierAgent Core Team"
 __license__ = "MIT"
 

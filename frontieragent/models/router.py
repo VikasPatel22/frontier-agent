@@ -158,12 +158,16 @@ class CognitiveModelRouter:
             if cancel_event is not None and cancel_event.is_set():
                 raise ModelProviderError("Turn cancelled by user (ESC).", retryable=False)
             try:
-                return adapter.chat(
-                    messages=messages,
-                    tools=tools,
-                    effort=effort,
-                    temperature=self.config.temperature,
-                )
+                chat_kwargs: Dict[str, Any] = {
+                    "messages": messages,
+                    "tools": tools,
+                    "effort": effort,
+                    "temperature": self.config.temperature,
+                }
+                if getattr(adapter, "supports_stream_callbacks", False):
+                    chat_kwargs["status_cb"] = status_cb
+                    chat_kwargs["cancel_event"] = cancel_event
+                return adapter.chat(**chat_kwargs)
             except ModelProviderError as exc:
                 last_err = exc
                 if exc.retryable and attempt + 1 < max_retries:

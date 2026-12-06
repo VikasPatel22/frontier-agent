@@ -179,6 +179,8 @@ class FrontierAgent:
         )
 
         # Refresh live skill discovery from ~/.frontier/skills and workspace before every turn
+        if status_cb:
+            status_cb("loading", "Loading workspace & skills...")
         self.skills.discover()
         self.refresh_system_prompt()
         skill_context, _ = self.skills.build_turn_skill_context(prompt)

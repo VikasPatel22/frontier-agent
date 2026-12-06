@@ -19,7 +19,7 @@ from tuiharness import TUIHarness, fg_color, lerp_color, style, get_theme, visib
 from tuiharness.ansi import init_terminal
 
 from ..types import AgentActionRecord, Attachment, AutonomyMode, EffortLevel, TurnResult
-from .coalescer import format_elapsed_duration, render_turn_header, render_turn_trace
+from .coalescer import format_elapsed_duration, render_turn_header, render_turn_trace, style_action_summary
 from .logo import render_welcome_header
 from .markdown_plus import (
     CONTEXT_GREY,
@@ -719,7 +719,7 @@ class AgentCockpit:
         t = threading.Thread(target=_worker, daemon=True)
         t.start()
 
-        status_text = "Loading..."
+        status_text = "Loading workspace & skills..."
         completed_actions: List[AgentActionRecord] = []
         queued_next_turns: List[str] = []
         live_buf = ""
@@ -728,7 +728,7 @@ class AgentCockpit:
         tip_tick = 0
         offset = 0.0
         frame_idx = 0
-        run_started_at = time.perf_counter()
+        stage_started_at = time.perf_counter()
         zone_lines: List[str] = []
         zone_cursor_idx = 0
         zone_cursor_pos = 0
@@ -753,10 +753,10 @@ class AgentCockpit:
                 last = completed_actions[-1]
                 st_dot = style("●", fg=self.theme.success if last.success else self.theme.error)
                 sum_budget = max(8, cols - len(last.tool_name) - 6)
-                sum_clamped = (last.summary[: sum_budget - 1] + "…") if len(last.summary) > sum_budget else last.summary
-                lines.append(f" {st_dot} {style(last.tool_name, fg=self.theme.warning, bold=True)} {style(sum_clamped, fg=muted_grey)}")
+                styled_sum = style_action_summary(last, self.theme, muted_fg=muted_grey, max_width=sum_budget)
+                lines.append(f" {st_dot} {style(last.tool_name, fg=self.theme.warning, bold=True)} {styled_sum}")
 
-            elapsed_now = int(time.perf_counter() - run_started_at)
+            elapsed_now = int(time.perf_counter() - stage_started_at)
             lines.append(self._shimmer_line(status_text, offset, frame_idx, elapsed_s=elapsed_now))
             tip_txt = turn_tips[tip_idx % len(turn_tips)]
             tip_budget = max(10, cols - 6)
@@ -811,7 +811,10 @@ class AgentCockpit:
                         break
 
                     if ev_type == "status":
-                        status_text = str(ev_val)
+                        new_status = str(ev_val)
+                        if new_status != status_text:
+                            status_text = new_status
+                            stage_started_at = time.perf_counter()
                     elif ev_type == "action":
                         completed_actions.append(ev_val)
                     elif ev_type == "approval":

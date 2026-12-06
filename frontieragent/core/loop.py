@@ -6,6 +6,7 @@ import json
 import queue
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from groundanchor import Verifier as GroundVerifier
@@ -24,6 +25,34 @@ from ..types import (
     LLMMessage,
     TurnResult,
 )
+
+
+def _tool_status_label(tool_name: str, args: Dict[str, Any]) -> str:
+    """Map local tool execution to user-specified lifecycle phase verbs."""
+    name = (tool_name or "").strip()
+    if name in ("read_file", "grep_search", "find_files", "list_dir"):
+        raw = str(args.get("path") or args.get("pattern") or args.get("query") or "workspace").strip()
+        target = Path(raw).name if ("/" in raw or "\\" in raw) and Path(raw).name else raw
+        if len(target) > 36:
+            target = target[:33] + "..."
+        return f"Inspecting {target or 'workspace'}..."
+    if name in ("edit_file", "write_file"):
+        raw = str(args.get("path") or "file").strip()
+        target = Path(raw).name or raw
+        if len(target) > 36:
+            target = target[:33] + "..."
+        return f"Patching {target}..."
+    if name == "run_command":
+        cmd = " ".join(str(args.get("command") or "").split())
+        if len(cmd) > 42:
+            cmd = cmd[:39] + "..."
+        return f"Running {cmd}..." if cmd else "Running command..."
+    if name in ("web_search", "web_scrape", "grounded_search"):
+        q = " ".join(str(args.get("query") or args.get("url") or "").split())
+        if len(q) > 38:
+            q = q[:35] + "..."
+        return f"Searching web ({q})..." if q else "Searching web ()..."
+    return f"Running {name}..."
 
 
 class CognitiveLoop:
@@ -113,12 +142,12 @@ class CognitiveLoop:
                     self.memory.add_message(LLMMessage(role="user", content=combined))
 
             if self.config.auto_compact and self.memory.needs_compaction():
-                compacted_n = self.memory.compact()
-                if compacted_n > 0 and status_cb:
-                    status_cb("compact", f"Compacted {compacted_n} older messages to preserve context...")
+                if status_cb:
+                    status_cb("compact", "Compacting context...")
+                self.memory.compact()
 
             if status_cb:
-                status_cb("thinking", f"Reasoning ({self.router.active_model})...")
+                status_cb("connecting", f"Connecting to {self.router.active_model}...")
 
             def _build_req_messages() -> List[LLMMessage]:
                 msgs = list(self.memory.messages)
@@ -164,7 +193,9 @@ class CognitiveLoop:
                 )
                 if self.config.auto_compact and is_ctx_overflow and self.memory.compact(keep_recent=4) > 0:
                     if status_cb:
-                        status_cb("compact", "Context limit reached — compacting conversation...")
+                        status_cb("compact", "Compacting context...")
+                    if status_cb:
+                        status_cb("connecting", f"Connecting to {self.router.active_model}...")
                     llm_resp = self.router.chat(
                         messages=_build_req_messages(),
                         tools=schemas,
@@ -209,7 +240,7 @@ class CognitiveLoop:
                     break
 
                 if status_cb:
-                    status_cb("tool", f"Running {tc.name}...")
+                    status_cb("tool", _tool_status_label(tc.name, tc.arguments or {}))
 
                 ok, out, err, rec = self.tools.execute(
                     tool_name=tc.name,
@@ -258,10 +289,7 @@ class CognitiveLoop:
                         self.circuit._total_tokens = 0
                         self.circuit._state = CircuitState.CLOSED
                         if status_cb:
-                            status_cb(
-                                "compact",
-                                f"Token budget reached ({self.circuit.max_tokens:,} = 80% of {self.context_limit:,}) — compacted {compacted_n} messages and continuing...",
-                            )
+                            status_cb("compact", "Compacting context...")
                         continue
                     result.interventions.append(reason)
                     if intervention.recovery_prompt:
@@ -291,7 +319,7 @@ class CognitiveLoop:
             and not result.cancelled
         ):
             if status_cb:
-                status_cb("ground", "Verifying facts with GroundAnchor...")
+                status_cb("ground", "Auditing with GroundAnchor...")
             report = self.ground_verifier.verify(
                 sources=self.memory.turn_evidence_sources,
                 response=result.final_answer,

@@ -7,7 +7,7 @@ import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..types import EffortLevel, LLMMessage, ModelResponse
 
@@ -88,6 +88,106 @@ def post_json(
         raise ModelProviderError(f"Invalid JSON response from {url}: {e}", retryable=False) from e
 
 
+def stream_json_events(
+    url: str,
+    payload: Dict[str, Any],
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 90.0,
+    on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    cancel_event: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    """POST JSON and consume SSE/NDJSON stream incrementally, or return full JSON if non-streaming."""
+    body = json.dumps(payload).encode("utf-8")
+    req_headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream, application/x-ndjson, application/json",
+        "User-Agent": "FrontierAgent/0.2.0",
+    }
+    if headers:
+        req_headers.update(headers)
+
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            is_sse = "text/event-stream" in ctype
+            is_ndjson = "ndjson" in ctype or "stream+json" in ctype
+
+            first_bytes = b""
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ModelProviderError("Turn cancelled by user (ESC).", retryable=False)
+                line_bytes = resp.readline()
+                if not line_bytes:
+                    break
+                if line_bytes.strip():
+                    first_bytes = line_bytes
+                    break
+
+            if not first_bytes:
+                return None
+
+            first_text = first_bytes.decode("utf-8", errors="replace").strip()
+            if not is_sse and not is_ndjson:
+                if first_text.startswith(("data:", "event:", ":")):
+                    is_sse = True
+                else:
+                    rest = resp.read().decode("utf-8", errors="replace")
+                    raw = first_bytes.decode("utf-8", errors="replace") + rest
+                    return json.loads(raw)
+
+            def _dispatch_line(line: str) -> bool:
+                s = line.strip()
+                if not s or s.startswith(":") or s.startswith("event:"):
+                    return True
+                if s.startswith("data:"):
+                    data_str = s[5:].strip()
+                    if data_str == "[DONE]":
+                        return False
+                elif is_sse:
+                    return True
+                else:
+                    data_str = s
+                try:
+                    evt = json.loads(data_str)
+                except json.JSONDecodeError:
+                    return True
+                if isinstance(evt, dict) and on_event is not None:
+                    on_event(evt)
+                return True
+
+            if not _dispatch_line(first_text):
+                return None
+
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ModelProviderError("Turn cancelled by user (ESC).", retryable=False)
+                line_bytes = resp.readline()
+                if not line_bytes:
+                    break
+                if not _dispatch_line(line_bytes.decode("utf-8", errors="replace")):
+                    break
+            return None
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")[:500]
+        except Exception:
+            pass
+        retryable = e.code in (408, 429, 500, 502, 503, 504, 529)
+        raise ModelProviderError(
+            f"HTTP {e.code} from {url}: {err_body or e.reason}",
+            status_code=e.code,
+            retryable=retryable,
+        ) from e
+    except urllib.error.URLError as e:
+        raise ModelProviderError(f"Network error contacting {url}: {e.reason}", retryable=True) from e
+    except TimeoutError as e:
+        raise ModelProviderError(f"Request timed out contacting {url}", retryable=True) from e
+    except json.JSONDecodeError as e:
+        raise ModelProviderError(f"Invalid JSON response from {url}: {e}", retryable=False) from e
+
+
 def split_think_tags(text: str) -> Tuple[str, str]:
     """Extract <think>...</think> reasoning traces cleanly if embedded in model text."""
     import re
@@ -105,6 +205,7 @@ class BaseModelAdapter(ABC):
     """Abstract provider interface normalizing chat + tool calling across LLMs."""
 
     provider_name: str = "base"
+    supports_stream_callbacks: bool = False
 
     def __init__(self, model: str, api_key: Optional[str] = None, api_base: Optional[str] = None):
         self.model = model

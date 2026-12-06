@@ -38,7 +38,12 @@ from frontieragent.models.base import ModelProviderError, split_think_tags
 from frontieragent.models.gemini import GeminiAdapter
 from frontieragent.models.ollama import OllamaAdapter
 from frontieragent.models.openai_compat import OpenAICompatAdapter
-from frontieragent.ui.coalescer import coalesce_actions, render_turn_header, render_turn_trace
+from frontieragent.ui.coalescer import (
+    coalesce_actions,
+    render_turn_header,
+    render_turn_trace,
+    style_action_summary,
+)
 from frontieragent.ui.logo import render_halfblock_logo, render_welcome_header
 from frontieragent.ui.markdown_plus import MarkdownPlusRenderer
 from frontieragent.ui.prompt_bar import InteractivePromptBar
@@ -1672,6 +1677,134 @@ class TestFrontierAgentSuite(unittest.TestCase):
             pb_mod.poll_key = orig_poll
             sys.stdin.isatty = orig_in_tty
             sys.stdout.isatty = orig_out_tty
+
+    # 30. v0.2.0: Green/Red Diffs, Max Steps 60, SSE Phase Stream & Harness Verbs
+    def test_v020_diff_colors_max_steps_and_sse_streaming_phases(self) -> None:
+        from frontieragent import AgentCockpit
+        from frontieragent.types import AgentConfig
+        from tuiharness import strip_ansi
+
+        # A. Default max_steps = 60 and /steps slash configuration
+        self.assertEqual(AgentConfig().max_steps, 60)
+        cfg = self.cfg_mgr.load_config(overrides={"provider": "openai"})
+        self.assertEqual(cfg.max_steps, 60)
+
+        agent = FrontierAgent(workspace=self.workspace, config=cfg, config_mgr=self.cfg_mgr)
+        self.assertEqual(agent.config.max_steps, 60)
+        cockpit = AgentCockpit(workspace=self.workspace)
+        cont_cmd, _ = handle_slash_command("/steps 48", agent, cockpit)
+        self.assertTrue(cont_cmd)
+        self.assertEqual(agent.config.max_steps, 48)
+        self.assertEqual(self.cfg_mgr.load_config(overrides={"provider": "openai"}).max_steps, 48)
+
+        # B. Green +lines / Red -lines ANSI coloring in style_action_summary
+        from tuiharness import style
+        theme = MarkdownPlusRenderer().theme
+        rec = AgentActionRecord(
+            step_index=1,
+            tool_name="write_file",
+            category="edit",
+            target="README.md",
+            summary="write_file README.md (+90 -0)",
+            additions=90,
+            deletions=0,
+        )
+        colored = style_action_summary(rec, theme)
+        self.assertEqual(strip_ansi(colored), "write_file README.md (+90 -0)")
+        self.assertIn(style("+90", fg=theme.success, bold=True), colored)
+        self.assertIn(style("-0", fg=theme.error, bold=True), colored)
+
+        # C. Real SSE streaming phase detection (Connecting -> Reasoning -> Drafting -> Generating)
+        class _SSEHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.end_headers()
+                chunks = [
+                    {"choices": [{"delta": {"reasoning_content": "Thinking deeply..."}}]},
+                    {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "read_file", "arguments": "{\"path\":"}}]}}]},
+                    {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"sample.txt\"}"}}]}}]},
+                    {"choices": [{"delta": {"content": "Final streamed answer."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 120, "completion_tokens": 35}},
+                ]
+                for c in chunks:
+                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _SSEHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            adapter = OpenAICompatAdapter(
+                provider_name="openai",
+                model="nvidia/nemotron-test",
+                api_key="test-key",
+                api_base=f"http://127.0.0.1:{port}/v1",
+            )
+            sse_statuses: List[tuple[str, str]] = []
+            resp = adapter.chat(
+                [LLMMessage(role="user", content="hi")],
+                status_cb=lambda ph, msg: sse_statuses.append((ph, msg)),
+            )
+            self.assertEqual(resp.thought, "Thinking deeply...")
+            self.assertEqual(resp.content, "Final streamed answer.")
+            self.assertEqual(len(resp.tool_calls), 1)
+            self.assertEqual(resp.tool_calls[0].name, "read_file")
+            self.assertEqual(resp.tool_calls[0].arguments.get("path"), "sample.txt")
+            self.assertEqual(resp.prompt_tokens, 120)
+            self.assertEqual(resp.completion_tokens, 35)
+            self.assertEqual(sse_statuses[0], ("thinking", "Reasoning (nvidia/nemotron-test)..."))
+            self.assertEqual(sse_statuses[1], ("drafting", "Drafting tool call..."))
+            self.assertEqual(sse_statuses[2], ("generating", "Generating..."))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # D. Full FrontierAgent.run() lifecycle phase verbs + GroundAnchor verb
+        from frontieragent.models.base import BaseModelAdapter
+        (self.workspace / "app.py").write_text("VALUE = 42\n", encoding="utf8")
+
+        class _LifecycleAdapter(BaseModelAdapter):
+            provider_name = "custom"
+            supports_stream_callbacks = True
+
+            def __init__(self) -> None:
+                super().__init__(model="glm-5.3-flash", api_key="k", api_base="http://localhost")
+                self.step = 0
+
+            def chat(self, messages, tools=None, effort=None, temperature=0.2, status_cb=None, cancel_event=None) -> ModelResponse:
+                self.step += 1
+                if status_cb:
+                    status_cb("thinking", f"Reasoning ({self.model})...")
+                if self.step == 1:
+                    if status_cb:
+                        status_cb("drafting", "Drafting tool call...")
+                    return ModelResponse(
+                        tool_calls=[
+                            ToolCallRequest(id="t1", name="read_file", arguments={"path": "app.py"}),
+                            ToolCallRequest(id="t2", name="write_file", arguments={"path": "note.md", "content": "hi"}),
+                        ]
+                    )
+                if status_cb:
+                    status_cb("generating", "Generating...")
+                return ModelResponse(content="Read app.py where VALUE is 42 and wrote note.md.")
+
+        agent.set_model_adapter(_LifecycleAdapter())
+        run_phases: List[tuple[str, str]] = []
+        turn = agent.run("Inspect app and write note", status_cb=lambda k, m: run_phases.append((k, m)))
+        self.assertEqual(turn.final_answer, "Read app.py where VALUE is 42 and wrote note.md.")
+        labels = [m for _, m in run_phases]
+        self.assertIn("Loading workspace & skills...", labels)
+        self.assertIn("Connecting to glm-5.3-flash...", labels)
+        self.assertIn("Inspecting app.py...", labels)
+        self.assertIn("Patching note.md...", labels)
+        self.assertIn("Auditing with GroundAnchor...", labels)
 
 
 if __name__ == "__main__":

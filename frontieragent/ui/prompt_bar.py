@@ -43,6 +43,7 @@ SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/models", "List all live models available on active endpoint"),
     ("/model", "Switch model or interactively pick from endpoint models"),
     ("/mode", "Switch autonomy mode directly (safe / auto / plan / yolo)"),
+    ("/steps", "Configure max steps per turn (default 60)"),
     ("/plan", "Switch to Plan mode or outline steps for a goal"),
     ("/effort", "Cycle reasoning effort (low / medium / high / xhigh)"),
     ("/undo", "Revert workspace files to previous checkpoint"),

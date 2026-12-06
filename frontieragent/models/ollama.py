@@ -5,16 +5,23 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ..types import EffortLevel, LLMMessage, ModelResponse, ToolCallRequest
-from .base import BaseModelAdapter, ModelProviderError, post_json, split_think_tags
+from .base import (
+    BaseModelAdapter,
+    ModelProviderError,
+    post_json,
+    split_think_tags,
+    stream_json_events,
+)
 
 
 class OllamaAdapter(BaseModelAdapter):
     """Connects directly to local Ollama daemon for zero-cost offline autonomy."""
 
     provider_name = "ollama"
+    supports_stream_callbacks = True
 
     def __init__(
         self,
@@ -30,6 +37,8 @@ class OllamaAdapter(BaseModelAdapter):
         tools: Optional[List[Dict[str, Any]]] = None,
         effort: EffortLevel = EffortLevel.HIGH,
         temperature: float = 0.2,
+        status_cb: Optional[Callable[[str, str], None]] = None,
+        cancel_event: Optional[Any] = None,
     ) -> ModelResponse:
         formatted: List[Dict[str, Any]] = []
         for msg in messages:
@@ -65,7 +74,7 @@ class OllamaAdapter(BaseModelAdapter):
         payload: Dict[str, Any] = {
             "model": self.model,
             "messages": formatted,
-            "stream": False,
+            "stream": bool(status_cb is not None),
             "options": {"temperature": temperature},
         }
         if tools:
@@ -73,8 +82,82 @@ class OllamaAdapter(BaseModelAdapter):
 
         url = f"{self.api_base.rstrip('/')}/api/chat"
         t0 = time.perf_counter()
-        raw = post_json(url, payload, timeout=180.0)
+        stream_content_parts: List[str] = []
+        stream_thought_parts: List[str] = []
+        stream_raw_tcs: List[Dict[str, Any]] = []
+        stream_p_tok = 0
+        stream_c_tok = 0
+        last_phase = ""
+
+        def _emit_phase(phase: str, label: str) -> None:
+            nonlocal last_phase
+            if status_cb is not None and phase != last_phase:
+                last_phase = phase
+                status_cb(phase, label)
+
+        def _on_ndjson(evt: Dict[str, Any]) -> None:
+            nonlocal stream_p_tok, stream_c_tok
+            if "error" in evt and evt["error"]:
+                raise ModelProviderError(f"Ollama error: {evt['error']}")
+            m = evt.get("message") or {}
+            t_chunk = m.get("thinking") or ""
+            if t_chunk:
+                stream_thought_parts.append(t_chunk)
+                _emit_phase("thinking", f"Reasoning ({self.model})...")
+            tcs = m.get("tool_calls") or []
+            if tcs:
+                stream_raw_tcs.extend(tcs)
+                _emit_phase("drafting", "Drafting tool call...")
+            c_chunk = m.get("content") or ""
+            if c_chunk:
+                stream_content_parts.append(c_chunk)
+                joined = "".join(stream_content_parts)
+                if "<think>" in joined and "</think>" not in joined:
+                    _emit_phase("thinking", f"Reasoning ({self.model})...")
+                else:
+                    _emit_phase("generating", "Generating...")
+            if evt.get("done"):
+                stream_p_tok = int(evt.get("prompt_eval_count", stream_p_tok))
+                stream_c_tok = int(evt.get("eval_count", stream_c_tok))
+
+        if status_cb is not None:
+            raw = stream_json_events(url, payload, timeout=180.0, on_event=_on_ndjson, cancel_event=cancel_event)
+        else:
+            raw = post_json(url, payload, timeout=180.0)
         latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        if raw is None:
+            raw_content = "".join(stream_content_parts)
+            thinking_field = "".join(stream_thought_parts)
+            tag_thought, cleaned = split_think_tags(raw_content)
+            tool_calls_out: List[ToolCallRequest] = []
+            for tc in stream_raw_tcs:
+                fn = tc.get("function", {})
+                args = fn.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = {}
+                tool_calls_out.append(
+                    ToolCallRequest(
+                        id=f"oll_{uuid.uuid4().hex[:8]}",
+                        name=fn.get("name", ""),
+                        arguments=args or {},
+                    )
+                )
+            return ModelResponse(
+                content=cleaned,
+                thought=thinking_field or tag_thought,
+                tool_calls=tool_calls_out,
+                prompt_tokens=stream_p_tok,
+                completion_tokens=stream_c_tok,
+                cost_usd=0.0,
+                latency_ms=latency_ms,
+                model=self.model,
+                provider=self.provider_name,
+                finish_reason="stop",
+            )
 
         msg_out = raw.get("message", {})
         if not msg_out and "error" in raw:

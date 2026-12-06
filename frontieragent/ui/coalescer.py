@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -9,6 +10,35 @@ from typing import Dict, List, Optional
 from tuiharness import Theme, style
 
 from ..types import AgentActionRecord, Attachment, TurnResult
+
+
+def style_action_summary(
+    rec: AgentActionRecord,
+    theme: Theme,
+    muted_fg: Optional[tuple[int, int, int]] = None,
+    max_width: int = 80,
+) -> str:
+    """Render action summary with green `+lines` and red `-lines` diff counters."""
+    text = rec.summary or ""
+    fg_muted = muted_fg or theme.dim
+    m = re.search(r"^(.*?)\s*\(\+(\d+)\s+-(\d+)\)\s*$", text)
+    if m or (rec.additions > 0 or rec.deletions > 0):
+        base = m.group(1) if m else re.sub(r"\s*\(\+\d+\s+-\d+\)\s*$", "", text)
+        add_n = int(m.group(2)) if m else rec.additions
+        del_n = int(m.group(3)) if m else rec.deletions
+        diff_plain = f"(+{add_n} -{del_n})"
+        base_budget = max(4, max_width - len(diff_plain) - 1)
+        if len(base) > base_budget:
+            base = base[: base_budget - 1] + "…"
+        plus_s = style(f"+{add_n}", fg=theme.success, bold=True)
+        minus_s = style(f"-{del_n}", fg=theme.error, bold=True)
+        return (
+            f"{style(base, fg=fg_muted)} "
+            f"{style('(', fg=fg_muted)}{plus_s} {minus_s}{style(')', fg=fg_muted)}"
+        ).strip()
+    if len(text) > max_width:
+        text = text[: max_width - 1] + "…"
+    return style(text, fg=fg_muted)
 
 
 def format_media_strip_lines(
@@ -127,8 +157,9 @@ class ActionGroup:
         lines = [header]
         for rec in self.items:
             st = style("✓", fg=theme.success) if rec.success else style("✗", fg=theme.error)
+            sum_rendered = style_action_summary(rec, theme, muted_fg=theme.subheads, max_width=72)
             lines.append(
-                f"     {st} {style(rec.tool_name, fg=theme.info)} {style(rec.summary, fg=theme.subheads)} "
+                f"     {st} {style(rec.tool_name, fg=theme.info)} {sum_rendered} "
                 f"{style(f'[{rec.duration_ms:.1f}ms]', fg=theme.dim)}"
             )
             if rec.detail and not rec.success:
