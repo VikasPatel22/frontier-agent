@@ -49,7 +49,7 @@
 
 ### Zero-Setup Universal One-Line Installers (Recommended)
 
-Automatically installs or upgrades `frontier` + `fnr` (standalone `frontier.exe` on Windows / `frontieragent[all]` + Chromium on macOS & Linux), syncs `FRONTIER.md` + `skills.zip` into `~/.frontier/`, preserves `config.json` & `mcp.json`, installs `git` & `node` if missing, and installs the `FrontierAgent AI` VS Code extension when `code` CLI is available:
+Automatically installs or upgrades `frontier` + `fnr` (standalone `frontier.exe` on Windows / `frontieragent[all]` + Chromium on macOS & Linux), syncs `FRONTIER.md` + `skills.zip` into `~/.frontier/`, preserves `config.json` & `mcp.json`, installs `git` & `node` if missing, and installs the `FrontierAgent Cockpit` VS Code extension when `code` CLI is available:
 
 **Windows (PowerShell):**
 ```powershell
@@ -107,12 +107,12 @@ pip install -e ".[all]"
 python -m playwright install chromium
 ```
 
-### Full Stack + VS Code Extension (`VikasPatel22.frontieragent-ai` v0.3.0)
+### Full Stack + VS Code Extension (`VikasPatel22.frontieragent-cockpit` v0.3.0)
 
-- **VS Code Extension ID:** `VikasPatel22.frontieragent-ai` (install from Marketplace UI, [GitHub Releases](https://github.com/VikasPatel22/frontier-agent-vscode/releases/latest) `frontieragent-ai-0.3.0.vsix`, or build from source):
+- **VS Code Extension ID:** `VikasPatel22.frontieragent-cockpit` (install from Marketplace UI, [GitHub Releases](https://github.com/VikasPatel22/frontier-agent-vscode/releases/latest) `frontieragent-cockpit-0.3.0.vsix`, or build from source):
 
 ```bash
-git clone https://github.com/VikasPatel22/frontier-agent-vscode.git && cd frontier-agent-vscode && npm install && npm test && npx @vscode/vsce package --no-dependencies && code --install-extension ./frontieragent-ai-0.3.0.vsix --force
+git clone https://github.com/VikasPatel22/frontier-agent-vscode.git && cd frontier-agent-vscode && npm install && npm test && npx @vscode/vsce package --no-dependencies && code --install-extension ./frontieragent-cockpit-0.3.0.vsix --force
 ```
 
 All provider configs, MCP server manifests (`~/.frontier/mcp.json`), sessions, and modular skills are saved cleanly under `~/.frontier/` (`~/.frontier/skills/`).
