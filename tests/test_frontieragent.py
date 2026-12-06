@@ -1806,6 +1806,446 @@ class TestFrontierAgentSuite(unittest.TestCase):
         self.assertIn("Patching note.md...", labels)
         self.assertIn("Auditing with GroundAnchor...", labels)
 
+    # 31. Stage 1: Built-in Lazy Stdio LSP Diagnostics Hook
+    def test_stage1_lsp_stdio_diagnostics_after_edit(self) -> None:
+        import sys
+        from frontieragent.lsp import LspManager
+        from frontieragent.models.base import BaseModelAdapter
+
+        mock_lsp = self.workspace / "_mock_lsp.py"
+        mock_lsp.write_text(
+            "import json, sys\n"
+            "def read_msg():\n"
+            "    headers = {}\n"
+            "    while True:\n"
+            "        line = sys.stdin.buffer.readline()\n"
+            "        if not line: return None\n"
+            "        s = line.decode('ascii', 'replace').strip()\n"
+            "        if not s: break\n"
+            "        if ':' in s:\n"
+            "            k, v = s.split(':', 1)\n"
+            "            headers[k.strip().lower()] = v.strip()\n"
+            "    n = int(headers.get('content-length', '0'))\n"
+            "    if n <= 0: return None\n"
+            "    return json.loads(sys.stdin.buffer.read(n).decode('utf-8'))\n"
+            "def send_msg(obj):\n"
+            "    b = json.dumps(obj).encode('utf-8')\n"
+            "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode('ascii') + b)\n"
+            "    sys.stdout.buffer.flush()\n"
+            "while True:\n"
+            "    m = read_msg()\n"
+            "    if m is None: break\n"
+            "    method = m.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        send_msg({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {}}})\n"
+            "    elif method == 'shutdown':\n"
+            "        send_msg({'jsonrpc': '2.0', 'id': m['id'], 'result': None})\n"
+            "    elif method == 'exit':\n"
+            "        break\n"
+            "    elif method == 'textDocument/didOpen':\n"
+            "        td = m['params']['textDocument']\n"
+            "        diags = [{'range': {'start': {'line': 0, 'character': 4}}, 'severity': 1, 'code': 'F821', 'message': 'Undefined name BAD_SYMBOL'}] if 'BAD_SYMBOL' in td['text'] else []\n"
+            "        send_msg({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': td['uri'], 'diagnostics': diags}})\n"
+            "    elif method == 'textDocument/didChange':\n"
+            "        td = m['params']['textDocument']\n"
+            "        txt = m['params']['contentChanges'][0]['text']\n"
+            "        diags = [{'range': {'start': {'line': 0, 'character': 4}}, 'severity': 1, 'code': 'F821', 'message': 'Undefined name BAD_SYMBOL'}] if 'BAD_SYMBOL' in txt else []\n"
+            "        send_msg({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': td['uri'], 'diagnostics': diags}})\n",
+            encoding="utf-8",
+        )
+
+        lsp_mgr = LspManager(
+            workspace=self.workspace,
+            wait_timeout=2.0,
+            custom_servers={".py": [sys.executable, str(mock_lsp)]},
+        )
+        cfg = self.cfg_mgr.load_config(overrides={"provider": "openai", "mode": "auto"})
+        agent = FrontierAgent(workspace=self.workspace, config=cfg, config_mgr=self.cfg_mgr)
+        agent.tools.lsp.close()
+        agent.tools.lsp = lsp_mgr
+
+        seen_tool_outputs: List[str] = []
+
+        class _LspAwareAdapter(BaseModelAdapter):
+            provider_name = "custom"
+
+            def __init__(self) -> None:
+                super().__init__(model="gpt-4o", api_key="k", api_base="http://localhost")
+                self.step = 0
+
+            def chat(self, messages, tools=None, effort=None, temperature=0.2) -> ModelResponse:
+                self.step += 1
+                for msg in messages:
+                    if msg.role == "tool" and msg.content:
+                        seen_tool_outputs.append(msg.content)
+                if self.step == 1:
+                    return ModelResponse(tool_calls=[
+                        ToolCallRequest(id="c1", name="write_file", arguments={"path": "broken.py", "content": "x = BAD_SYMBOL\n"})
+                    ])
+                if self.step == 2:
+                    return ModelResponse(tool_calls=[
+                        ToolCallRequest(id="c2", name="edit_file", arguments={"path": "broken.py", "target": "BAD_SYMBOL", "replacement": "42"})
+                    ])
+                return ModelResponse(content="Fixed broken.py to x = 42 cleanly.")
+
+        try:
+            agent.set_model_adapter(_LspAwareAdapter())
+            turn = agent.run("Create broken.py and fix any diagnostics")
+            self.assertEqual(turn.final_answer, "Fixed broken.py to x = 42 cleanly.")
+            self.assertTrue(any("[LSP Diagnostics for broken.py (1 errors, 0 warnings)]" in s for s in seen_tool_outputs))
+            self.assertTrue(any("L1:5 [Error] (F821): Undefined name BAD_SYMBOL" in s for s in seen_tool_outputs))
+            # After step 2's edit fixes BAD_SYMBOL, the edit_file tool output must have no diagnostics
+            edit_outs = [s for s in seen_tool_outputs if "Edited" in s or "replaced" in s.lower() or "broken.py" in s]
+            self.assertTrue(all("Undefined name BAD_SYMBOL" not in s for s in edit_outs[-1:]))
+        finally:
+            agent.close()
+
+    # 32. Stage 2: Core MCP Stdio + HTTP/SSE Client, /mcp CLI Commands & Image Forwarding
+    def test_stage2_mcp_stdio_http_cli_and_image_forwarding(self) -> None:
+        import base64
+        import sys
+        from contextlib import redirect_stdout
+        from frontieragent import AgentCockpit
+        from frontieragent.mcp import load_mcp_configs, save_mcp_server
+        from frontieragent.models.base import BaseModelAdapter
+
+        # 1x1 valid PNG
+        tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        mock_stdio = self.workspace / "_mock_mcp_stdio.py"
+        mock_stdio.write_text(
+            "import json, sys\n"
+            f"PNG_B64 = {tiny_png_b64!r}\n"
+            "for raw in sys.stdin:\n"
+            "    raw = raw.strip()\n"
+            "    if not raw: continue\n"
+            "    m = json.loads(raw)\n"
+            "    method = m.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        res = {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'demo'}, 'capabilities': {'tools': {}}}\n"
+            "    elif method == 'tools/list':\n"
+            "        res = {'tools': [\n"
+            "            {'name': 'ping', 'description': 'Read-only ping', 'inputSchema': {'type': 'object', 'properties': {}}, 'annotations': {'readOnlyHint': True}},\n"
+            "            {'name': 'render_shot', 'description': 'Capture image', 'inputSchema': {'type': 'object', 'properties': {'label': {'type': 'string'}}}, 'annotations': {'readOnlyHint': False}},\n"
+            "        ]}\n"
+            "    elif method == 'tools/call':\n"
+            "        tc = (m.get('params') or {}).get('name')\n"
+            "        if tc == 'ping':\n"
+            "            res = {'content': [{'type': 'text', 'text': 'pong-ok'}]}\n"
+            "        else:\n"
+            "            res = {'content': [{'type': 'text', 'text': 'Captured demo shot.'}, {'type': 'image', 'data': PNG_B64, 'mimeType': 'image/png'}]}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': res}) + '\\n')\n"
+            "    sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+
+        # Real HTTP/SSE MCP server
+        class _McpHttpHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                req_obj = json.loads(self.rfile.read(n).decode("utf-8"))
+                method = req_obj.get("method")
+                if "id" not in req_obj:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                if method == "initialize":
+                    res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}
+                elif method == "tools/list":
+                    res = {"tools": [{"name": "remote_lookup", "description": "SSE lookup", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}}]}
+                elif method == "tools/call":
+                    res = {"content": [{"type": "text", "text": "http-sse-ok"}]}
+                else:
+                    res = {}
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Mcp-Session-Id", "sess-030")
+                self.end_headers()
+                self.wfile.write(f"data: {json.dumps({'jsonrpc': '2.0', 'id': req_obj['id'], 'result': res})}\n\n".encode("utf-8"))
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _McpHttpHandler)
+        srv_t = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_t.start()
+
+        try:
+            save_mcp_server(self.cfg_mgr.home, self.workspace, "stdio_demo", command=sys.executable, args=[str(mock_stdio)], scope="global")
+            save_mcp_server(self.cfg_mgr.home, self.workspace, "http_demo", url=f"http://127.0.0.1:{srv.server_address[1]}/mcp", scope="project")
+            merged = load_mcp_configs(self.workspace and self.cfg_mgr.home, self.workspace)
+            self.assertIn("stdio_demo", merged)
+            self.assertIn("http_demo", merged)
+
+            cfg = self.cfg_mgr.load_config(overrides={"provider": "openai", "mode": "auto"})
+            agent = FrontierAgent(workspace=self.workspace, config=cfg, config_mgr=self.cfg_mgr)
+            cockpit = AgentCockpit(workspace=self.workspace)
+
+            # Check PLAN mode filters non-readonly MCP tool cleanly
+            agent.mcp.ensure_connected()
+            plan_names = {s["function"]["name"] for s in agent.tools.get_schemas(AutonomyMode.PLAN)}
+            self.assertIn("mcp__stdio_demo__ping", plan_names)
+            self.assertIn("mcp__http_demo__remote_lookup", plan_names)
+            self.assertNotIn("mcp__stdio_demo__render_shot", plan_names)
+
+            observed_image_counts: List[int] = []
+
+            class _McpModelAdapter(BaseModelAdapter):
+                provider_name = "custom"
+
+                def __init__(self) -> None:
+                    super().__init__(model="gpt-4o", api_key="k", api_base="http://localhost")
+                    self.step = 0
+
+                def chat(self, messages, tools=None, effort=None, temperature=0.2) -> ModelResponse:
+                    self.step += 1
+                    imgs = sum(len(m.attachments) for m in messages if m.role == "user")
+                    observed_image_counts.append(imgs)
+                    if self.step == 1:
+                        return ModelResponse(tool_calls=[
+                            ToolCallRequest(id="m1", name="mcp__stdio_demo__render_shot", arguments={"label": "ui"}),
+                            ToolCallRequest(id="m2", name="mcp__http_demo__remote_lookup", arguments={}),
+                        ])
+                    return ModelResponse(content="Observed captured screenshot and http-sse-ok cleanly.")
+
+            agent.set_model_adapter(_McpModelAdapter())
+            turn = agent.run("Capture demo shot and verify remote lookup")
+            self.assertEqual(turn.final_answer, "Observed captured screenshot and http-sse-ok cleanly.")
+            # Step 1 had 0 user images; Step 2 received the forwarded PNG attachment!
+            self.assertEqual(observed_image_counts, [0, 1])
+
+            # Verify /mcp slash commands work cleanly
+            import io
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                handle_slash_command("/mcp", agent, cockpit)
+                handle_slash_command("/mcp disable http_demo", agent, cockpit)
+                handle_slash_command("/mcp enable http_demo", agent, cockpit)
+                handle_slash_command("/mcp remove http_demo", agent, cockpit)
+            out_txt = buf.getvalue()
+            self.assertIn("stdio_demo", out_txt)
+            self.assertIn("http_demo", out_txt)
+            self.assertEqual(len(load_mcp_configs(self.cfg_mgr.home, self.workspace)), 1)
+            agent.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # 33. Stage 3: Native browser_* Tools, CDP Bridge, [e1] Refs, Screenshot Forwarding, Guardrails & pyproject Extras
+    def test_stage3_browser_cdp_refs_screenshot_guardrails_and_extras(self) -> None:
+        import base64
+        import hashlib
+        import socket
+        import struct
+        from frontieragent.models.base import BaseModelAdapter
+        from frontieragent.tools.browser import find_system_browser, is_local_url
+
+        # Verify pyproject.toml extras & zero required third-party runtime deps
+        pyproj = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn("browser = [", pyproj)
+        self.assertIn('"playwright>=1.45"', pyproj)
+        self.assertIn('"frontieragent[docs,browser]"', pyproj)
+
+        # System Chrome/Edge helper & URL allowlist helpers
+        _ = find_system_browser()
+        self.assertTrue(is_local_url("http://localhost:3000/app"))
+        self.assertTrue(is_local_url("http://127.0.0.1:8000"))
+        self.assertFalse(is_local_url("https://example.com"))
+
+        tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        cdp_actions: List[str] = []
+
+        # Pure stdlib HTTP (/json/list) + RFC 6455 WebSocket CDP test server
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(5)
+        port = srv_sock.getsockname()[1]
+        stop_ev = threading.Event()
+
+        def _send_ws_text(conn: socket.socket, txt: str) -> None:
+            raw = txt.encode("utf-8")
+            hdr = bytearray([0x81])
+            n = len(raw)
+            if n < 126:
+                hdr.append(n)
+            elif n < 65536:
+                hdr.append(126)
+                hdr.extend(struct.pack(">H", n))
+            else:
+                hdr.append(127)
+                hdr.extend(struct.pack(">Q", n))
+            conn.sendall(bytes(hdr) + raw)
+
+        def _recv_ws_frame(conn: socket.socket, rx: bytearray) -> Optional[str]:
+            def _exact(k: int) -> bytes:
+                while len(rx) < k:
+                    c = conn.recv(4096)
+                    if not c:
+                        raise EOFError
+                    rx.extend(c)
+                out = bytes(rx[:k])
+                del rx[:k]
+                return out
+
+            b1, b2 = _exact(2)
+            op = b1 & 0x0F
+            if op == 8:
+                return None
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", _exact(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", _exact(8))[0]
+            mkey = _exact(4) if masked else b""
+            payload = _exact(length)
+            if masked:
+                payload = bytes(b ^ mkey[i % 4] for i, b in enumerate(payload))
+            return payload.decode("utf-8", errors="replace")
+
+        def _serve_cdp() -> None:
+            while not stop_ev.is_set():
+                try:
+                    srv_sock.settimeout(0.2)
+                    conn, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+                def _handle(c: socket.socket) -> None:
+                    try:
+                        buf = b""
+                        while b"\r\n\r\n" not in buf:
+                            chunk = c.recv(4096)
+                            if not chunk:
+                                return
+                            buf += chunk
+                        head, rest = buf.split(b"\r\n\r\n", 1)
+                        head_txt = head.decode("utf-8", errors="replace")
+                        req_line = head_txt.splitlines()[0]
+                        if "Upgrade: websocket" in head_txt or "upgrade: websocket" in head_txt.lower():
+                            ws_key = ""
+                            for ln in head_txt.splitlines():
+                                if ln.lower().startswith("sec-websocket-key:"):
+                                    ws_key = ln.split(":", 1)[1].strip()
+                            acc = base64.b64encode(
+                                hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+                            ).decode("ascii")
+                            c.sendall(
+                                (
+                                    "HTTP/1.1 101 Switching Protocols\r\n"
+                                    "Upgrade: websocket\r\n"
+                                    "Connection: Upgrade\r\n"
+                                    f"Sec-WebSocket-Accept: {acc}\r\n\r\n"
+                                ).encode("ascii")
+                            )
+                            rx = bytearray(rest)
+                            while not stop_ev.is_set():
+                                msg_s = _recv_ws_frame(c, rx)
+                                if msg_s is None:
+                                    break
+                                req_obj = json.loads(msg_s)
+                                mid = req_obj["id"]
+                                method = req_obj["method"]
+                                params = req_obj.get("params") or {}
+                                cdp_actions.append(method)
+                                if method in ("Page.enable", "Runtime.enable", "Page.navigate"):
+                                    res = {"frameId": "1"} if method == "Page.navigate" else {}
+                                elif method == "Runtime.evaluate":
+                                    expr = str(params.get("expression") or "")
+                                    if "data-frontier-ref" in expr and "el.click()" in expr:
+                                        res = {"result": {"value": {"ok": True}}}
+                                    elif "maxItems" in expr or "SNAPSHOT" in expr or "visible" in expr.lower() or "document.querySelectorAll" in expr:
+                                        res = {"result": {"value": {"title": "Local App", "url": f"http://127.0.0.1:{port}/", "count": 1, "tree": '[e1] button "Submit"', "textPreview": "Welcome"}}}
+                                    elif "document.title" in expr:
+                                        res = {"result": {"value": {"title": "Local App", "url": f"http://127.0.0.1:{port}/"}}}
+                                    else:
+                                        res = {"result": {"value": "eval-ok"}}
+                                elif method == "Page.captureScreenshot":
+                                    res = {"data": tiny_png_b64}
+                                else:
+                                    res = {}
+                                _send_ws_text(c, json.dumps({"id": mid, "result": res}))
+                        elif "/json/list" in req_line:
+                            body = json.dumps([{"type": "page", "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/1"}]).encode("utf-8")
+                            c.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii") + body)
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
+
+                threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+        cdp_t = threading.Thread(target=_serve_cdp, daemon=True)
+        cdp_t.start()
+
+        try:
+            cfg = self.cfg_mgr.load_config(overrides={"provider": "openai", "mode": "auto"})
+            agent = FrontierAgent(workspace=self.workspace, config=cfg, config_mgr=self.cfg_mgr)
+            agent.tools.browser.prefer_playwright = False
+
+            # Guardrail: external non-localhost URL blocked in AUTO without approval
+            ok_ext, _, err_ext, _ = agent.tools.execute(
+                "browser_open",
+                {"url": "https://example.com", "cdp_url": f"http://127.0.0.1:{port}"},
+                AutonomyMode.AUTO,
+            )
+            self.assertFalse(ok_ext)
+            self.assertIn("guardrail", (err_ext or "").lower())
+
+            # Guardrail: PLAN mode blocks browser_act / browser_eval
+            ok_plan, _, err_plan, _ = agent.tools.execute(
+                "browser_act",
+                {"action": "click", "ref": "e1"},
+                AutonomyMode.PLAN,
+            )
+            self.assertFalse(ok_plan)
+            self.assertIn("Blocked in PLAN mode", err_plan or "")
+
+            # End-to-end turn: open localhost CDP -> snapshot ([e1]) -> click e1 -> screenshot -> multimodal attachment on step 3!
+            seen_imgs: List[int] = []
+
+            class _BrowserAdapter(BaseModelAdapter):
+                provider_name = "custom"
+
+                def __init__(self) -> None:
+                    super().__init__(model="gpt-4o", api_key="k", api_base="http://localhost")
+                    self.step = 0
+
+                def chat(self, messages, tools=None, effort=None, temperature=0.2) -> ModelResponse:
+                    self.step += 1
+                    seen_imgs.append(sum(len(m.attachments) for m in messages if m.role == "user"))
+                    if self.step == 1:
+                        return ModelResponse(tool_calls=[
+                            ToolCallRequest(id="b1", name="browser_open", arguments={"url": f"http://127.0.0.1:{port}/", "cdp_url": f"http://127.0.0.1:{port}"}),
+                            ToolCallRequest(id="b2", name="browser_snapshot", arguments={}),
+                        ])
+                    if self.step == 2:
+                        return ModelResponse(tool_calls=[
+                            ToolCallRequest(id="b3", name="browser_act", arguments={"action": "click", "ref": "e1"}),
+                            ToolCallRequest(id="b4", name="browser_screenshot", arguments={}),
+                        ])
+                    return ModelResponse(content="Opened Local App, clicked [e1], and captured screenshot cleanly.")
+
+            agent.set_model_adapter(_BrowserAdapter())
+            turn = agent.run("Test local web app and inspect screenshot")
+            self.assertEqual(turn.final_answer, "Opened Local App, clicked [e1], and captured screenshot cleanly.")
+            self.assertEqual(seen_imgs, [0, 0, 1])
+            self.assertIn("Page.navigate", cdp_actions)
+            self.assertIn("Page.captureScreenshot", cdp_actions)
+            agent.close()
+        finally:
+            stop_ev.set()
+            try:
+                srv_sock.close()
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

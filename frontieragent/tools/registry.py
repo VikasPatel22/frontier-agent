@@ -19,11 +19,24 @@ from frontierharness import (
 )
 from searchharnes import AGENT_TOOL_SCHEMAS as SEARCH_SCHEMAS, SearchHarnes, execute_agent_tool
 
-from ..types import AgentActionRecord, AutonomyMode
+from ..lsp import LspManager
+from ..mcp import McpManager
+from ..types import AgentActionRecord, Attachment, AutonomyMode
+from .browser import BrowserController
 from .workspace import WorkspaceTools
 
 
-_MUTATING_TOOLS = {"edit_file", "write_file", "run_command", "run_skill_script", "start_background", "kill_task", "revert_checkpoint"}
+_MUTATING_TOOLS = {
+    "edit_file",
+    "write_file",
+    "run_command",
+    "run_skill_script",
+    "start_background",
+    "kill_task",
+    "revert_checkpoint",
+    "browser_act",
+    "browser_eval",
+}
 _READ_ONLY_TOOLS = {
     "read_file",
     "list_dir",
@@ -40,6 +53,9 @@ _READ_ONLY_TOOLS = {
     "get_task_status",
     "list_skills",
     "use_skill",
+    "browser_open",
+    "browser_snapshot",
+    "browser_screenshot",
 }
 
 
@@ -56,10 +72,16 @@ class UnifiedToolRegistry:
         approval_gate: Optional[Any] = None,
         use_docker: bool = False,
         skills: Optional[Any] = None,
+        lsp: Optional[LspManager] = None,
+        mcp: Optional[McpManager] = None,
     ):
         self.workspace = workspace.resolve()
         self.checkpoint_mgr = checkpoint_mgr
         self.skills = skills
+        self.lsp = lsp or LspManager(workspace=self.workspace)
+        self.mcp = mcp
+        self.browser = BrowserController(workspace=self.workspace)
+        self._pending_attachments: List[Attachment] = []
         self.engine = ToolEngine(
             workspace_roots=[self.workspace],
             default_cwd=str(self.workspace),
@@ -314,20 +336,92 @@ class UnifiedToolRegistry:
                     },
                 },
             },
-            {
-                "type": "function",
-                "function": {
-                    "name": "verify_workspace",
-                    "description": "Run syntax validation and project test suite.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "test_command": {"type": "string"},
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "verify_workspace",
+                        "description": "Run syntax validation and project test suite.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "test_command": {"type": "string"},
+                            },
                         },
                     },
                 },
-            },
-        ]
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser_open",
+                        "description": "Open a URL in a persistent Chromium browser (auto-detects system Chrome/Edge or connects to CDP --remote-debugging-port=9222). In SAFE/AUTO modes external URLs require approval while localhost is allowed.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "url": {"type": "string", "description": "Target URL (e.g. http://localhost:3000)"},
+                                "headed": {"type": "boolean", "default": False, "description": "Show visible browser window"},
+                                "cdp_url": {"type": "string", "default": "", "description": "Optional existing CDP URL like http://127.0.0.1:9222"},
+                            },
+                            "required": ["url"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser_snapshot",
+                        "description": "Capture accessibility-style interactive element tree with short refs ([e1], [e2]) and page console errors.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "max_elements": {"type": "integer", "default": 80},
+                            },
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser_act",
+                        "description": "Interact with an element ref from browser_snapshot (click, type, scroll, press_key).",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "action": {"type": "string", "enum": ["click", "type", "fill", "scroll", "press_key"]},
+                                "ref": {"type": "string", "default": "", "description": "Element ref from browser_snapshot, e.g. 'e1'"},
+                                "value": {"type": "string", "default": "", "description": "Text to type, key name, or 'up'/'down'"},
+                            },
+                            "required": ["action"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser_screenshot",
+                        "description": "Capture a PNG screenshot of the open browser page and attach it directly to your multimodal vision context.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "full_page": {"type": "boolean", "default": False},
+                            },
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser_eval",
+                        "description": "Evaluate JavaScript expression on the active browser page for DOM/state debugging.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "js": {"type": "string", "description": "JavaScript expression to evaluate"},
+                            },
+                            "required": ["js"],
+                        },
+                    },
+                },
+            ]
 
         if self.skills is not None:
             core_schemas.extend([
@@ -378,9 +472,21 @@ class UnifiedToolRegistry:
             ])
 
         all_schemas = core_schemas + SEARCH_SCHEMAS
+        if self.mcp is not None:
+            all_schemas = all_schemas + self.mcp.get_tool_schemas(mode=mode)
         if mode == AutonomyMode.PLAN:
-            return [s for s in all_schemas if s["function"]["name"] in _READ_ONLY_TOOLS]
+            return [
+                s for s in all_schemas
+                if s["function"]["name"] in _READ_ONLY_TOOLS
+                or (self.mcp is not None and self.mcp.is_read_only(s["function"]["name"]))
+            ]
         return all_schemas
+
+    def pop_pending_attachments(self) -> List[Attachment]:
+        """Return and clear transient multimodal attachments emitted by tools (e.g. MCP/browser screenshots)."""
+        out = list(self._pending_attachments)
+        self._pending_attachments.clear()
+        return out
 
     def execute(
         self,
@@ -390,6 +496,113 @@ class UnifiedToolRegistry:
         step_index: int = 1,
     ) -> tuple[bool, str, Optional[str], AgentActionRecord]:
         """Execute a tool with mode guard, diff calculation, and telemetry recording."""
+        if tool_name in ("browser_open", "browser_snapshot", "browser_act", "browser_screenshot", "browser_eval"):
+            if mode == AutonomyMode.PLAN and tool_name in _MUTATING_TOOLS:
+                err = f"Blocked in PLAN mode: '{tool_name}' mutates browser state."
+                rec = AgentActionRecord(step_index=step_index, tool_name=tool_name, category="browser", summary=f"Blocked {tool_name}", success=False, detail=err)
+                return False, "", err, rec
+            if mode == AutonomyMode.SAFE and tool_name in _MUTATING_TOOLS and self.engine.approval_gate is not None:
+                gate = self.engine.approval_gate
+                approved = gate.request_approval(tool_name, args) if hasattr(gate, "request_approval") else (gate(tool_name, args) if callable(gate) else True)
+                if not approved:
+                    err = f"User rejected browser action '{tool_name}'."
+                    rec = AgentActionRecord(step_index=step_index, tool_name=tool_name, category="browser", summary=f"Rejected {tool_name}", success=False, detail=err)
+                    return False, "", err, rec
+            t_b = time.perf_counter()
+            try:
+                if tool_name == "browser_open":
+                    out_txt = self.browser.open_url(
+                        str(args.get("url") or ""),
+                        headed=bool(args.get("headed", False)),
+                        cdp_url=str(args.get("cdp_url") or ""),
+                        mode=mode,
+                        approval_gate=self.engine.approval_gate,
+                    )
+                elif tool_name == "browser_snapshot":
+                    out_txt = self.browser.snapshot(max_elements=int(args.get("max_elements", 80)))
+                elif tool_name == "browser_act":
+                    out_txt = self.browser.act(
+                        str(args.get("action") or ""),
+                        ref=str(args.get("ref") or ""),
+                        value=str(args.get("value") or ""),
+                    )
+                elif tool_name == "browser_screenshot":
+                    out_txt, att = self.browser.screenshot(full_page=bool(args.get("full_page", False)))
+                    self._pending_attachments.append(att)
+                else:
+                    out_txt = self.browser.eval_js(str(args.get("js") or ""))
+                target_b = self._extract_target(tool_name, args)
+                rec = AgentActionRecord(
+                    step_index=step_index,
+                    tool_name=tool_name,
+                    category="browser",
+                    summary=target_b,
+                    target=target_b,
+                    success=True,
+                    duration_ms=(time.perf_counter() - t_b) * 1000.0,
+                    detail=out_txt[:1500],
+                )
+                return True, out_txt, None, rec
+            except Exception as exc:
+                err_txt = str(exc)
+                rec = AgentActionRecord(
+                    step_index=step_index,
+                    tool_name=tool_name,
+                    category="browser",
+                    summary=f"{tool_name} failed",
+                    target=self._extract_target(tool_name, args),
+                    success=False,
+                    duration_ms=(time.perf_counter() - t_b) * 1000.0,
+                    detail=err_txt[:1500],
+                )
+                return False, "", err_txt, rec
+
+        if self.mcp is not None and self.mcp.is_mcp_tool(tool_name):
+            if mode == AutonomyMode.PLAN and not self.mcp.is_read_only(tool_name):
+                err = f"Blocked in PLAN mode: '{tool_name}' may mutate external MCP state."
+                rec = AgentActionRecord(
+                    step_index=step_index,
+                    tool_name=tool_name,
+                    category="mcp",
+                    summary=f"Blocked {tool_name} in plan mode",
+                    success=False,
+                    detail=err,
+                )
+                return False, "", err, rec
+            if mode == AutonomyMode.SAFE and not self.mcp.is_read_only(tool_name) and self.engine.approval_gate is not None:
+                gate = self.engine.approval_gate
+                approved = True
+                if hasattr(gate, "request_approval"):
+                    approved = bool(gate.request_approval(tool_name, args))
+                elif callable(gate):
+                    approved = bool(gate(tool_name, args))
+                if not approved:
+                    err = f"User rejected MCP tool execution: {tool_name}"
+                    rec = AgentActionRecord(
+                        step_index=step_index,
+                        tool_name=tool_name,
+                        category="mcp",
+                        summary=f"Rejected {tool_name}",
+                        success=False,
+                        detail=err,
+                    )
+                    return False, "", err, rec
+            t_mcp = time.perf_counter()
+            ok, out_txt, atts, err_txt = self.mcp.call_tool(tool_name, args)
+            if atts:
+                self._pending_attachments.extend(atts)
+            rec = AgentActionRecord(
+                step_index=step_index,
+                tool_name=tool_name,
+                category="mcp",
+                summary=f"{tool_name}",
+                target=tool_name,
+                success=ok,
+                duration_ms=(time.perf_counter() - t_mcp) * 1000.0,
+                detail=(out_txt or err_txt or "")[:1500],
+            )
+            return ok, out_txt, err_txt, rec
+
         if mode == AutonomyMode.PLAN and tool_name in _MUTATING_TOOLS:
             err = f"Blocked in PLAN mode: '{tool_name}' mutates state. Switch mode with Shift+Tab to execute edits."
             rec = AgentActionRecord(
@@ -423,12 +636,18 @@ class UnifiedToolRegistry:
                 pass
 
         res = self.engine.execute(tool_name=tool_name, args=norm_args)
+        output_txt = res.output or ""
         err_msg = res.error
         if not res.success and self.engine.approval_gate is not None:
             fb = getattr(self.engine.approval_gate, "last_rejection_feedback", None)
             if fb:
                 err_msg = f"{err_msg or ''}\n[User Amendment]: {fb}".strip()
                 self.engine.approval_gate.last_rejection_feedback = None
+
+        if res.success and tool_name in ("edit_file", "write_file") and "path" in norm_args and self.lsp is not None:
+            diag_txt = self.lsp.check_file(Path(norm_args["path"]))
+            if diag_txt:
+                output_txt = f"{output_txt}\n\n{diag_txt}".strip()
 
         category = self._categorize_tool(tool_name)
         target = self._extract_target(tool_name, norm_args)
@@ -441,11 +660,11 @@ class UnifiedToolRegistry:
             target=target,
             success=res.success,
             duration_ms=res.duration_ms,
-            detail=(res.output or err_msg or "")[:1500],
+            detail=(output_txt or err_msg or "")[:1500],
             additions=adds,
             deletions=dels,
         )
-        return res.success, res.output, err_msg, rec
+        return res.success, output_txt, err_msg, rec
 
     @staticmethod
     def _categorize_tool(name: str) -> str:

@@ -29,6 +29,7 @@ from .config import (
     probe_ollama,
 )
 from .core.agent import FrontierAgent
+from .mcp import remove_mcp_server, save_mcp_server, set_mcp_server_disabled
 from .types import Attachment, AutonomyMode, EffortLevel, MEDIA_EXTENSIONS, format_attachments_summary
 from .ui.cockpit import AgentCockpit, CockpitApprovalGate
 from .ui.markdown_plus import MUTED_GREY, erase_terminal_rows
@@ -638,6 +639,60 @@ def handle_slash_command(
                 )
                 scr = str(len(sk.scripts)) if sk.scripts else "-"
                 rows.append(f"| `{sk.name}` | {status_tag} | {scr} | {' '.join(sk.description.split())[:62]} |")
+            print(cockpit.md.render("\n".join(rows)))
+        return True, None
+
+    if cmd == "/mcp":
+        sub_arg = arg.strip()
+        if sub_arg == "reload":
+            errs = agent.mcp.reload()
+            summary = agent.mcp.status_summary()
+            print(style(f"  ✓ Reloaded {len(summary)} MCP server(s).\n", fg=cockpit.theme.success))
+            for k, v in errs.items():
+                print(style(f"  ! {k}: {v}", fg=cockpit.theme.warning))
+            return True, None
+        if sub_arg.startswith("add "):
+            import shlex
+            parts = shlex.split(sub_arg[4:].strip())
+            if len(parts) < 2:
+                print(style("  Usage: /mcp add <name> <url-or-command> [args...]\n", fg=cockpit.theme.warning))
+                return True, None
+            srv_name, first_target, *rest_args = parts
+            if first_target.startswith(("http://", "https://")):
+                cfg_p = save_mcp_server(agent.config_mgr.home, agent.workspace, srv_name, url=first_target)
+            else:
+                cfg_p = save_mcp_server(agent.config_mgr.home, agent.workspace, srv_name, command=first_target, args=rest_args)
+            errs = agent.mcp.reload()
+            print(style(f"  ✓ Saved MCP server '{srv_name}' to {cfg_p}\n", fg=cockpit.theme.success))
+            if srv_name in errs:
+                print(style(f"  ! Connection warning: {errs[srv_name]}\n", fg=cockpit.theme.warning))
+            return True, None
+        if sub_arg.startswith(("remove ", "rm ")):
+            srv_name = sub_arg.split(None, 1)[1].strip()
+            ok = remove_mcp_server(agent.config_mgr.home, agent.workspace, srv_name)
+            agent.mcp.reload()
+            msg_col = cockpit.theme.success if ok else cockpit.theme.warning
+            print(style(f"  {'✓ Removed' if ok else '! Not found:'} '{srv_name}'\n", fg=msg_col))
+            return True, None
+        if sub_arg.startswith(("disable ", "enable ")):
+            act, srv_name = sub_arg.split(None, 1)
+            ok = set_mcp_server_disabled(agent.config_mgr.home, agent.workspace, srv_name.strip(), disabled=(act == "disable"))
+            agent.mcp.reload()
+            msg_col = cockpit.theme.success if ok else cockpit.theme.warning
+            print(style(f"  {'✓ Updated' if ok else '! Not found:'} '{srv_name.strip()}'\n", fg=msg_col))
+            return True, None
+
+        agent.mcp.ensure_connected()
+        summary = agent.mcp.status_summary()
+        cfg_file = agent.config_mgr.home / "mcp.json"
+        print(style(f"  MCP config: {cfg_file}", fg=MUTED_GREY))
+        if not summary:
+            print(style("  (No MCP servers configured. Add one with `/mcp add <name> <command-or-url>`.)\n", fg=cockpit.theme.dim))
+        else:
+            rows = ["| Server | Transport | Status | Tools | Target |", "| :--- | :--- | :--- | :--- | :--- |"]
+            for s in summary:
+                st = "disabled" if s["disabled"] else ("connected" if s["connected"] else "error")
+                rows.append(f"| `{s['name']}` | `{s['transport']}` | {st} | {s['tools']} | `{str(s['target'])[:44]}` |")
             print(cockpit.md.render("\n".join(rows)))
         return True, None
 
@@ -1281,6 +1336,50 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from .mcp import McpManager
+    cfg_mgr = ConfigManager()
+    ws = Path(args.workspace).resolve()
+    cockpit = AgentCockpit(workspace=ws)
+    act = getattr(args, "mcp_action", None) or "list"
+
+    if act == "add":
+        name = args.name
+        if getattr(args, "url", None):
+            cfg_p = save_mcp_server(cfg_mgr.home, ws, name, url=args.url, scope=args.scope)
+        else:
+            if not args.command:
+                print(style("Pass either `--url <endpoint>` or `<command> [args...]`.", fg=cockpit.theme.warning))
+                return 1
+            cfg_p = save_mcp_server(cfg_mgr.home, ws, name, command=args.command[0], args=args.command[1:], scope=args.scope)
+        print(f"Saved MCP server '{name}' in {cfg_p}")
+        return 0
+    if act == "remove":
+        ok = remove_mcp_server(cfg_mgr.home, ws, args.name)
+        print(f"Removed '{args.name}'" if ok else f"Server '{args.name}' not found.")
+        return 0 if ok else 1
+    if act in ("enable", "disable"):
+        ok = set_mcp_server_disabled(cfg_mgr.home, ws, args.name, disabled=(act == "disable"))
+        print(f"Updated '{args.name}'" if ok else f"Server '{args.name}' not found.")
+        return 0 if ok else 1
+
+    mgr = McpManager(home_dir=cfg_mgr.home, workspace=ws)
+    try:
+        mgr.reload()
+        summary = mgr.status_summary()
+    finally:
+        mgr.close()
+    if not summary:
+        print("No MCP servers configured. Add one via: frontier mcp add <name> -- npx -y <pkg>")
+        return 0
+    rows = ["| Server | Transport | Status | Tools | Target |", "| :--- | :--- | :--- | :--- | :--- |"]
+    for s in summary:
+        st = "disabled" if s["disabled"] else ("connected" if s["connected"] else f"error: {s['error']}")
+        rows.append(f"| `{s['name']}` | `{s['transport']}` | {st} | {s['tools']} | `{str(s['target'])[:48]}` |")
+    print(cockpit.md.render("### Configured MCP Servers\n\n" + "\n".join(rows)))
+    return 0
+
+
 def cmd_benchmark(args: argparse.Namespace) -> int:
     from groundanchor import Verifier
     from loopcircuit import CircuitBreaker
@@ -1376,6 +1475,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench = sub.add_parser("benchmark", help="Run full-stack micro-benchmarks")
     p_bench.add_argument("--iterations", type=int, default=200)
 
+    p_mcp = sub.add_parser("mcp", help="Manage MCP servers (~/.frontier/mcp.json & .frontier/mcp.json)")
+    mcp_sub = p_mcp.add_subparsers(dest="mcp_action")
+    mcp_sub.add_parser("list", help="List configured MCP servers and connect to discover tools")
+    p_mcp_add = mcp_sub.add_parser("add", help="Add an MCP server (stdio command or --url)")
+    p_mcp_add.add_argument("name", help="Server identifier (e.g. github, postgres)")
+    p_mcp_add.add_argument("--url", help="Streamable HTTP / SSE MCP server URL")
+    p_mcp_add.add_argument("--scope", choices=["global", "project"], default="global")
+    p_mcp_add.add_argument("command", nargs=argparse.REMAINDER, help="Stdio executable and arguments")
+    p_mcp_rm = mcp_sub.add_parser("remove", help="Remove an MCP server")
+    p_mcp_rm.add_argument("name")
+    p_mcp_en = mcp_sub.add_parser("enable", help="Enable a disabled MCP server")
+    p_mcp_en.add_argument("name")
+    p_mcp_dis = mcp_sub.add_parser("disable", help="Disable an MCP server")
+    p_mcp_dis.add_argument("name")
+
     return parser
 
 
@@ -1420,6 +1534,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_doctor(args)
         if args.subcommand == "benchmark":
             return cmd_benchmark(args)
+        if args.subcommand == "mcp":
+            return cmd_mcp(args)
         return cmd_interactive(args)
     except KeyboardInterrupt:
         _reset_terminal_modes()

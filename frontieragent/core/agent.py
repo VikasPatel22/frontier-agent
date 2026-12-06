@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional
 from frontierharness import CheckpointManager, PromptBuilder
 
 from ..config import ConfigManager, discover_project_context, load_global_frontier_md, shorten_path
+from ..mcp import McpManager
 from ..memory import AgentMemory
 from ..models.base import BaseModelAdapter
 from ..models.router import CognitiveModelRouter
@@ -64,12 +65,14 @@ class FrontierAgent:
             frontier_skills_dir=self.config_mgr.skills_dir,
             custom_skills_path=self.config.custom_skills_path,
         )
+        self.mcp = McpManager(home_dir=self.config_mgr.home, workspace=self.workspace)
         self.tools = UnifiedToolRegistry(
             workspace=self.workspace,
             checkpoint_mgr=self.checkpoint_mgr,
             approval_gate=approval_gate,
             use_docker=self.config.use_docker,
             skills=self.skills,
+            mcp=self.mcp,
         )
         self.router = CognitiveModelRouter(config=self.config, config_mgr=self.config_mgr)
         initial_ctx_limit = self.config_mgr.resolve_model_context_limit(
@@ -138,6 +141,15 @@ class FrontierAgent:
     def refresh_system_prompt(self) -> None:
         self._init_system_prompt()
 
+    def close(self) -> None:
+        """Cleanly terminate background LSP, MCP, and Chromium processes."""
+        if getattr(self.tools, "lsp", None) is not None:
+            self.tools.lsp.close()
+        if getattr(self.tools, "browser", None) is not None:
+            self.tools.browser.close()
+        if getattr(self, "mcp", None) is not None:
+            self.mcp.close()
+
     def set_model_adapter(self, adapter: BaseModelAdapter) -> None:
         self.router.set_custom_adapter(adapter)
         self.sync_context_limit()
@@ -178,9 +190,10 @@ class FrontierAgent:
             total_tokens_before=self.total_tokens,
         )
 
-        # Refresh live skill discovery from ~/.frontier/skills and workspace before every turn
+        # Refresh live skill discovery & MCP connections before every turn
         if status_cb:
             status_cb("loading", "Loading workspace & skills...")
+        self.mcp.ensure_connected()
         self.skills.discover()
         self.refresh_system_prompt()
         skill_context, _ = self.skills.build_turn_skill_context(prompt)

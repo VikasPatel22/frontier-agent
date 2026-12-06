@@ -52,6 +52,17 @@ def _tool_status_label(tool_name: str, args: Dict[str, Any]) -> str:
         if len(q) > 38:
             q = q[:35] + "..."
         return f"Searching web ({q})..." if q else "Searching web ()..."
+    if name == "browser_open":
+        u = str(args.get("url") or "").strip()[:38]
+        return f"Opening {u}..." if u else "Opening browser..."
+    if name == "browser_snapshot":
+        return "Inspecting page accessibility tree..."
+    if name == "browser_act":
+        return f"Acting on [{args.get('ref') or args.get('action') or 'page'}]..."
+    if name == "browser_screenshot":
+        return "Capturing browser screenshot..."
+    if name == "browser_eval":
+        return "Evaluating page DOM..."
     return f"Running {name}..."
 
 
@@ -306,6 +317,17 @@ class CognitiveLoop:
 
             if result.circuit_tripped or result.cancelled:
                 break
+
+            pending_imgs = self.tools.pop_pending_attachments() if hasattr(self.tools, "pop_pending_attachments") else []
+            if pending_imgs:
+                labels = ", ".join(a.label for a in pending_imgs)
+                self.memory.add_message(
+                    LLMMessage(
+                        role="user",
+                        content=f"[Attached visual output from tool execution: {labels}]",
+                        attachments=pending_imgs,
+                    )
+                )
         else:
             result.final_answer = (
                 "Reached maximum step budget for this turn. Use `/stats` or continue with a focused prompt."

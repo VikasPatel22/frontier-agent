@@ -62,6 +62,7 @@ SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/doctor", "Run live engine & API configuration diagnostics"),
     ("/init", "Scan repo and generate FRONTIER.md project memory"),
     ("/skills", "Browse and pin modular agent skills"),
+    ("/mcp", "List, add, reload, or toggle MCP servers (~/.frontier/mcp.json)"),
     ("/stats", "Show session tokens, cost, latency, and grounding telemetry"),
     ("/theme", "Switch cockpit theme (cyberpunk, monokai_pro, dracula, nord)"),
     ("/clear", "Clear current conversation memory"),

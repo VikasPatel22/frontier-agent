@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "frontieragent"
-version = "0.2.0"
+version = "0.3.0"
 description = "Sovereign, hallucination-verified, multi-model autonomous coding & research AI agent built on the Frontier stack."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -54,8 +54,11 @@ docs = [
     "python-pptx>=1.0",
     "openpyxl>=3.1",
 ]
+browser = [
+    "playwright>=1.45",
+]
 all = [
-    "frontieragent[docs]",
+    "frontieragent[docs,browser]",
 ]
 
 [project.scripts]
