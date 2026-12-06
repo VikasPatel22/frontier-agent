@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.request
+
+
+def _redact_url_secret(url: str) -> str:
+    """Strip query API keys (e.g. ?key=...) before surfacing URLs in error messages."""
+    return re.sub(r'([?&]key=)[^&\s]+', r'\1***', url)
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -75,17 +81,18 @@ def post_json(
         except Exception:
             pass
         retryable = e.code in (408, 429, 500, 502, 503, 504, 529)
+        safe_url = _redact_url_secret(url)
         raise ModelProviderError(
-            f"HTTP {e.code} from {url}: {err_body or e.reason}",
+            f"HTTP {e.code} from {safe_url}: {err_body or e.reason}",
             status_code=e.code,
             retryable=retryable,
         ) from e
     except urllib.error.URLError as e:
-        raise ModelProviderError(f"Network error contacting {url}: {e.reason}", retryable=True) from e
+        raise ModelProviderError(f"Network error contacting {_redact_url_secret(url)}: {e.reason}", retryable=True) from e
     except TimeoutError as e:
-        raise ModelProviderError(f"Request timed out contacting {url}", retryable=True) from e
+        raise ModelProviderError(f"Request timed out contacting {_redact_url_secret(url)}", retryable=True) from e
     except json.JSONDecodeError as e:
-        raise ModelProviderError(f"Invalid JSON response from {url}: {e}", retryable=False) from e
+        raise ModelProviderError(f"Invalid JSON response from {_redact_url_secret(url)}: {e}", retryable=False) from e
 
 
 def stream_json_events(
@@ -175,17 +182,18 @@ def stream_json_events(
         except Exception:
             pass
         retryable = e.code in (408, 429, 500, 502, 503, 504, 529)
+        safe_url = _redact_url_secret(url)
         raise ModelProviderError(
-            f"HTTP {e.code} from {url}: {err_body or e.reason}",
+            f"HTTP {e.code} from {safe_url}: {err_body or e.reason}",
             status_code=e.code,
             retryable=retryable,
         ) from e
     except urllib.error.URLError as e:
-        raise ModelProviderError(f"Network error contacting {url}: {e.reason}", retryable=True) from e
+        raise ModelProviderError(f"Network error contacting {_redact_url_secret(url)}: {e.reason}", retryable=True) from e
     except TimeoutError as e:
-        raise ModelProviderError(f"Request timed out contacting {url}", retryable=True) from e
+        raise ModelProviderError(f"Request timed out contacting {_redact_url_secret(url)}", retryable=True) from e
     except json.JSONDecodeError as e:
-        raise ModelProviderError(f"Invalid JSON response from {url}: {e}", retryable=False) from e
+        raise ModelProviderError(f"Invalid JSON response from {_redact_url_secret(url)}: {e}", retryable=False) from e
 
 
 def split_think_tags(text: str) -> Tuple[str, str]:

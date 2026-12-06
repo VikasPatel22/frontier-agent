@@ -2451,6 +2451,68 @@ class TestFrontierAgentSuite(unittest.TestCase):
             shutil.rmtree(ws, ignore_errors=True)
             shutil.rmtree(home, ignore_errors=True)
 
+    # 38. v0.4.2: Gemini thoughtSignature round-trip, parallel functionResponse coalescing & API key redaction
+    def test_v042_gemini_thought_signature_and_key_redaction(self) -> None:
+        from unittest.mock import patch
+        from frontieragent.models.gemini import GeminiAdapter
+        from frontieragent.models.base import _redact_url_secret
+
+        self.assertEqual(
+            _redact_url_secret("https://generativelanguage.googleapis.com/v1beta/models/g:generateContent?key=SECRET123&alt=sse"),
+            "https://generativelanguage.googleapis.com/v1beta/models/g:generateContent?key=***&alt=sse",
+        )
+
+        adapter = GeminiAdapter(model="gemini-4-hydrogen", api_key="SECRET_KEY_XYZ")
+        seen_payloads: List[Dict[str, Any]] = []
+
+        def _fake_post(url: str, payload: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+            seen_payloads.append(payload)
+            if len(seen_payloads) == 1:
+                return {
+                    "candidates": [{
+                        "content": {
+                            "parts": [
+                                {"functionCall": {"name": "list_dir", "args": {"path": "."}}, "thoughtSignature": "sig_abc_999"},
+                                {"functionCall": {"name": "read_file", "args": {"path": "a.py"}}},
+                            ]
+                        },
+                        "finishReason": "STOP",
+                    }]
+                }
+            return {"candidates": [{"content": {"parts": [{"text": "Done"}]}, "finishReason": "STOP"}]}
+
+        with patch("frontieragent.models.gemini.post_json", side_effect=_fake_post):
+            r1 = adapter.chat([LLMMessage(role="user", content="check")])
+            self.assertEqual(len(r1.tool_calls), 2)
+            self.assertEqual(r1.tool_calls[0].thought_signature, "sig_abc_999")
+            self.assertIsNone(r1.tool_calls[1].thought_signature)
+
+            msgs = [
+                LLMMessage(role="user", content="check"),
+                LLMMessage(role="assistant", content="", tool_calls=r1.tool_calls),
+                LLMMessage(role="tool", tool_call_id=r1.tool_calls[0].id, tool_name="list_dir", content="['a.py']"),
+                LLMMessage(role="tool", tool_call_id=r1.tool_calls[1].id, tool_name="read_file", content="print(1)"),
+            ]
+            r2 = adapter.chat(msgs)
+            self.assertEqual(r2.content, "Done")
+            sent_contents = seen_payloads[1]["contents"]
+            # Assistant turn preserves exact thoughtSignature on first functionCall
+            self.assertEqual(sent_contents[1]["role"], "model")
+            self.assertEqual(sent_contents[1]["parts"][0]["thoughtSignature"], "sig_abc_999")
+            # Consecutive tool results are coalesced into a single user turn matching parallel call count
+            self.assertEqual(sent_contents[2]["role"], "user")
+            self.assertEqual(len(sent_contents[2]["parts"]), 2)
+
+            # Missing signature fallback on Gemini 4 injects skip_thought_signature_validator cleanly
+            seen_payloads.clear()
+            fallback_tc = ToolCallRequest(id="old_1", name="list_dir", arguments={"path": "."})
+            adapter.chat([
+                LLMMessage(role="user", content="hi"),
+                LLMMessage(role="assistant", content="", tool_calls=[fallback_tc]),
+                LLMMessage(role="tool", tool_call_id="old_1", tool_name="list_dir", content="ok"),
+            ])
+            self.assertEqual(seen_payloads[0]["contents"][1]["parts"][0]["thoughtSignature"], "skip_thought_signature_validator")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,15 +68,21 @@ class GeminiAdapter(BaseModelAdapter):
 
             if msg.role == "tool":
                 fn_name = msg.tool_name or id_to_name.get(msg.tool_call_id or "", "tool")
-                contents.append({
-                    "role": "user",
-                    "parts": [{
-                        "functionResponse": {
-                            "name": fn_name,
-                            "response": {"output": msg.content},
-                        }
-                    }],
-                })
+                fn_resp_part = {
+                    "functionResponse": {
+                        "name": fn_name,
+                        "response": {"output": msg.content},
+                    }
+                }
+                if (
+                    contents
+                    and contents[-1].get("role") == "user"
+                    and contents[-1].get("parts")
+                    and "functionResponse" in contents[-1]["parts"][0]
+                ):
+                    contents[-1]["parts"].append(fn_resp_part)
+                else:
+                    contents.append({"role": "user", "parts": [fn_resp_part]})
                 continue
 
             role = "model" if msg.role == "assistant" else "user"
@@ -98,13 +104,20 @@ class GeminiAdapter(BaseModelAdapter):
                         "text": f"[Attached file: {att.label} ({att.mime_type})]\n{att.to_text_preview()}"
                     })
 
-            for tc in msg.tool_calls:
-                parts.append({
+            m_lower = self.model.lower()
+            requires_sig = any(tok in m_lower for tok in ("gemini-3", "gemini-4", "2.5", "thinking"))
+            for tc_idx, tc in enumerate(msg.tool_calls):
+                fc_part: Dict[str, Any] = {
                     "functionCall": {
                         "name": tc.name,
                         "args": tc.arguments,
                     }
-                })
+                }
+                if tc.thought_signature:
+                    fc_part["thoughtSignature"] = tc.thought_signature
+                elif tc_idx == 0 and requires_sig:
+                    fc_part["thoughtSignature"] = "skip_thought_signature_validator"
+                parts.append(fc_part)
 
             if parts:
                 contents.append({"role": role, "parts": parts})
@@ -169,11 +182,13 @@ class GeminiAdapter(BaseModelAdapter):
                 if "functionCall" in p:
                     _emit_phase("drafting", "Drafting tool call...")
                     fc = p["functionCall"]
+                    sig = p.get("thoughtSignature") or p.get("thought_signature")
                     stream_tool_calls.append(
                         ToolCallRequest(
                             id=f"gem_{uuid.uuid4().hex[:8]}",
                             name=fc.get("name", ""),
                             arguments=fc.get("args", {}) or {},
+                            thought_signature=str(sig) if sig else None,
                         )
                     )
                 elif p.get("thought") and "text" in p:
@@ -224,11 +239,13 @@ class GeminiAdapter(BaseModelAdapter):
         for p in parts_out:
             if "functionCall" in p:
                 fc = p["functionCall"]
+                sig = p.get("thoughtSignature") or p.get("thought_signature")
                 tool_calls.append(
                     ToolCallRequest(
                         id=f"gem_{uuid.uuid4().hex[:8]}",
                         name=fc.get("name", ""),
                         arguments=fc.get("args", {}) or {},
+                        thought_signature=str(sig) if sig else None,
                     )
                 )
             elif p.get("thought") and "text" in p:

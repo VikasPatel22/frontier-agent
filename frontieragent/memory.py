@@ -205,6 +205,7 @@ class AgentMemory:
                 id=str(tc.get("id", "")),
                 name=str(tc.get("name", "")),
                 arguments=dict(tc.get("arguments") or {}),
+                thought_signature=tc.get("thought_signature"),
             )
             for tc in (raw.get("tool_calls") or [])
         ]
