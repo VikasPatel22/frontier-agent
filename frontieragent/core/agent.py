@@ -128,6 +128,7 @@ class FrontierAgent:
             "- Use `read_file`, `grep_search`, `find_files`, `list_dir` to inspect code efficiently before editing.",
             "- Use `web_search`, `web_scrape`, `grounded_search` (SearchHarnes) for live up-to-date web docs with zero subscription cost.",
             "- Use `edit_file` for surgical diffs; prefer `verify_workspace` after edits.",
+            "- To start a local server for testing or `browser_*` checks, ALWAYS use `start_background` (and stop it cleanly with `kill_task` afterwards)—never append `&` inside `run_command`.",
             "- Never redirect test output to scratch files (`out.txt`, `test_output.txt`), never depend on external URLs like `example.com` in unit tests (spin up a local `127.0.0.1` mock server instead), and never mark a task completed or passing if any test failed or requested `browser_*` checks were skipped.",
             "- Never fabricate numbers, test results, routes, file contents, or versions not directly observed.",
         ]
@@ -221,15 +222,24 @@ class FrontierAgent:
         self.refresh_system_prompt()
         skill_context, _ = self.skills.build_turn_skill_context(prompt)
 
-        turn = self.loop.run_turn(
-            user_prompt=prompt,
-            attachments=attachments,
-            status_cb=status_cb,
-            action_cb=action_cb,
-            cancel_event=cancel_event,
-            steering_queue=steering_queue,
-            ephemeral_context=skill_context,
-        )
+        proc_mgr = getattr(self.tools.engine, "proc", None)
+        if proc_mgr is not None:
+            proc_mgr.active_cancel_event = cancel_event
+        try:
+            turn = self.loop.run_turn(
+                user_prompt=prompt,
+                attachments=attachments,
+                status_cb=status_cb,
+                action_cb=action_cb,
+                cancel_event=cancel_event,
+                steering_queue=steering_queue,
+                ephemeral_context=skill_context,
+            )
+        finally:
+            if proc_mgr is not None:
+                proc_mgr.active_cancel_event = None
+            if cancel_event is not None and cancel_event.is_set():
+                self.tools.cancel_active()
         rp.lines_added = sum(a.additions for a in turn.actions)
         rp.lines_removed = sum(a.deletions for a in turn.actions)
         rp.commands_run = [a.target for a in turn.actions if a.category == "command" and a.target]

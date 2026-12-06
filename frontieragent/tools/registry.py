@@ -331,7 +331,7 @@ class UnifiedToolRegistry:
                 "type": "function",
                 "function": {
                     "name": "run_command",
-                    "description": "Execute shell command inside workspace (or a validated relative subdirectory via cwd).",
+                    "description": "Execute short-lived shell command inside workspace (or a validated relative subdirectory via cwd). NEVER use for long-running servers—use start_background instead.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -340,6 +340,45 @@ class UnifiedToolRegistry:
                             "timeout_seconds": {"type": "number", "default": 30.0},
                         },
                         "required": ["command"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "start_background",
+                    "description": "Start a long-running localhost server or watcher in the background inside workspace (returns task_id cleanly for kill_task).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "cwd": {"type": "string", "description": "Optional relative subdirectory within workspace root."},
+                        },
+                        "required": ["command"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_task_status",
+                    "description": "Check running/completed status of a background task started with start_background.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"task_id": {"type": "string"}},
+                        "required": ["task_id"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "kill_task",
+                    "description": "Terminate a background server/process tree started with start_background.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"task_id": {"type": "string"}},
+                        "required": ["task_id"],
                     },
                 },
             },
@@ -535,6 +574,16 @@ class UnifiedToolRegistry:
         out = list(self._pending_attachments)
         self._pending_attachments.clear()
         return out
+
+    def cancel_active(self) -> int:
+        """Immediately terminate any active foreground commands or background servers."""
+        proc = getattr(self.engine, "proc", None)
+        if proc is not None and hasattr(proc, "cancel_active"):
+            try:
+                return int(proc.cancel_active())
+            except Exception:
+                return 0
+        return 0
 
     def execute(
         self,

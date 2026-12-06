@@ -2513,6 +2513,60 @@ class TestFrontierAgentSuite(unittest.TestCase):
             ])
             self.assertEqual(seen_payloads[0]["contents"][1]["parts"][0]["thoughtSignature"], "skip_thought_signature_validator")
 
+    # 39. v0.4.3: Background server tools exposed + cooperative ESC cancel aborts active command fast
+    def test_v043_background_tools_and_fast_cancel_active(self) -> None:
+        import ast
+        import shutil
+        import threading
+        import time
+
+        ws = Path(tempfile.mkdtemp(prefix="fa_v043_"))
+        home = Path(tempfile.mkdtemp(prefix="fa_v043_home_"))
+        try:
+            agent = FrontierAgent(workspace=ws, config_mgr=ConfigManager(home_dir=home))
+            schema_names = {s["function"]["name"] for s in agent.tools.get_schemas(AutonomyMode.AUTO)}
+            self.assertIn("start_background", schema_names)
+            self.assertIn("get_task_status", schema_names)
+            self.assertIn("kill_task", schema_names)
+            self.assertIn("start_background", agent.memory.messages[0].content)
+
+            ok_bg, out_bg, _, _ = agent.tools.execute(
+                tool_name="start_background",
+                args={"command": "python -c \"import time; time.sleep(20)\""},
+                mode=AutonomyMode.YOLO,
+                step_index=1,
+            )
+            self.assertTrue(ok_bg, out_bg)
+            tid = ast.literal_eval(out_bg)["task_id"]
+
+            t0 = time.perf_counter()
+            timer = threading.Timer(0.25, agent.tools.cancel_active)
+            timer.start()
+            try:
+                ok_fg, _, err_fg, _ = agent.tools.execute(
+                    tool_name="run_command",
+                    args={"command": "python -c \"import time; time.sleep(20)\"", "timeout_seconds": 15.0},
+                    mode=AutonomyMode.YOLO,
+                    step_index=2,
+                )
+            finally:
+                timer.cancel()
+            self.assertFalse(ok_fg)
+            self.assertLess(time.perf_counter() - t0, 2.5)
+
+            ok_st, out_st, _, _ = agent.tools.execute(
+                tool_name="get_task_status",
+                args={"task_id": tid},
+                mode=AutonomyMode.PLAN,
+                step_index=3,
+            )
+            self.assertTrue(ok_st)
+            self.assertNotEqual(ast.literal_eval(out_st)["status"], "running")
+            agent.close()
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+            shutil.rmtree(home, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

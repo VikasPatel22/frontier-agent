@@ -849,6 +849,7 @@ class AgentCockpit:
         offset = 0.0
         frame_idx = 0
         stage_started_at = time.perf_counter()
+        cancel_started_at: Optional[float] = None
         zone_lines: List[str] = []
         zone_cursor_idx = 0
         zone_cursor_pos = 0
@@ -975,6 +976,10 @@ class AgentCockpit:
                         break
                     if k == "ESC":
                         cancel_event.set()
+                        if cancel_started_at is None:
+                            cancel_started_at = time.perf_counter()
+                        if hasattr(agent, "tools") and hasattr(agent.tools, "cancel_active"):
+                            agent.tools.cancel_active()
                         status_text = "Cancelling turn..."
                     elif k == "UP" and not live_buf and queued_next_turns:
                         live_buf = queued_next_turns.pop()
@@ -995,6 +1000,9 @@ class AgentCockpit:
                         live_buf += k
 
                 _draw_zone()
+                if cancel_event.is_set() and cancel_started_at is not None and (time.perf_counter() - cancel_started_at) >= 1.5:
+                    holder["timed_out_cancel"] = True
+                    break
                 offset += 0.65
                 frame_idx += 1
                 tip_tick += 1
@@ -1003,13 +1011,15 @@ class AgentCockpit:
                 time.sleep(0.065)
         except KeyboardInterrupt:
             cancel_event.set()
+            if hasattr(agent, "tools") and hasattr(agent.tools, "cancel_active"):
+                agent.tools.cancel_active()
             holder["interrupted"] = True
         finally:
             _clear_zone()
 
-        t.join(timeout=1.0)
-        if holder.get("interrupted") and holder["turn"] is None:
-            turn = TurnResult(user_prompt=user_prompt, cancelled=True, final_answer="Turn cancelled by user.")
+        t.join(timeout=0.15 if (cancel_event.is_set() or holder.get("interrupted")) else 1.0)
+        if holder.get("timed_out_cancel") or ((holder.get("interrupted") or cancel_event.is_set()) and holder["turn"] is None):
+            turn = TurnResult(user_prompt=user_prompt, cancelled=True, final_answer="Turn cancelled by user (ESC).")
         elif holder["err"] is not None:
             turn = TurnResult(user_prompt=user_prompt, error=str(holder["err"]), final_answer=f"Error: {holder['err']}")
         else:

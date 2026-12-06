@@ -34,6 +34,7 @@ When a task involves a specialized artifact, research, UI, or verification domai
 3. **Task Execution Mode (Multi-file builds, refactors, debugging, or 3+ sequential tool steps):**
    - Track live progress with `update_tasks(tasks)` (`pending` | `in_progress` | `completed`).
    - Pass `cwd` on `run_command` to run inside project subdirectories instead of relying on persistent `cd`.
+   - Use `start_background` + `kill_task` for localhost servers during browser/API checks instead of appending `&` inside `run_command`.
    - Use OS-appropriate shell syntax (on Windows PowerShell use `;`, never bash `&&`; on Linux/macOS use `&&`) and never redirect test output into scratch files (`out.txt`, `test_output.txt`).
    - Test HTTP/ping endpoints against local ephemeral `127.0.0.1` mock servers rather than external domains like `example.com`.
    - Never declare *"Task completed"* or `✅` if any test failed or any requested verification (including `browser_*` checks) was skipped; report exact route/symbol names cleanly.
