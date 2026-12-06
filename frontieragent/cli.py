@@ -22,6 +22,7 @@ from .config import (
     DEFAULT_MODELS,
     fetch_endpoint_models,
     format_context_length,
+    hydrate_frontier_home,
     initialize_frontier_md,
     list_ollama_models,
     mask_secret,
@@ -366,9 +367,11 @@ def handle_slash_command(
         return True, None
 
     if cmd == "/init":
+        hydrate_frontier_home(agent.config_mgr.home, force=False)
         fpath = initialize_frontier_md(agent.workspace)
+        agent.skills.discover()
         agent.refresh_system_prompt()
-        print(style(f"  ✓ Created {fpath.name} and updated agent context.\n", fg=cockpit.theme.success))
+        print(style(f"  ✓ Created {fpath.name} and hydrated ~/.frontier defaults cleanly.\n", fg=cockpit.theme.success))
         return True, None
 
     if cmd == "/compact":
@@ -1058,6 +1061,8 @@ def _collect_cli_overrides(args: argparse.Namespace, default_mode: Optional[str]
         overrides["max_steps"] = max(1, int(args.max_steps))
     if getattr(args, "sandbox", None) == "docker":
         overrides["use_docker"] = True
+    if getattr(args, "non_interactive", False):
+        overrides["non_interactive"] = True
     return overrides
 
 
@@ -1336,6 +1341,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_init(args: argparse.Namespace) -> int:
+    ws = Path(args.workspace).resolve()
+    cfg_mgr = ConfigManager()
+    rep = hydrate_frontier_home(cfg_mgr.home, force=bool(getattr(args, "force", False)))
+    ws_md = initialize_frontier_md(ws)
+    print(
+        f"Hydrated {cfg_mgr.home} (FRONTIER.md={'updated' if rep['frontier_md_updated'] else 'kept'}, "
+        f"skills_files={rep['skills_extracted']}) and initialized {ws_md}"
+    )
+    return 0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     from .mcp import McpManager
     cfg_mgr = ConfigManager()
@@ -1440,6 +1457,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-url", help="Custom API base URL override")
     parser.add_argument("--mode", choices=["safe", "auto", "plan", "yolo"], help="Autonomy mode")
     parser.add_argument("--max-steps", type=int, default=argparse.SUPPRESS, help="Maximum steps per turn (default: 60)")
+    parser.add_argument("--non-interactive", action="store_true", help="Skip interactive ask_user prompts using defaults")
     parser.add_argument("--theme", choices=list(THEMES.keys()), help="Cockpit color theme")
     parser.add_argument("--sandbox", choices=["local", "docker"], default="local", help="Shell sandbox target")
     parser.add_argument("--attach", nargs="+", default=argparse.SUPPRESS, help="Attach image, audio, video, or PDF files")
@@ -1471,6 +1489,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_mods.add_argument("--filter", help="Substring filter for model IDs")
 
     sub.add_parser("doctor", help="Inspect stack health, API keys, Ollama, and package versions")
+
+    p_init = sub.add_parser("init", help="Hydrate ~/.frontier/FRONTIER.md + skills.zip offline & initialize workspace FRONTIER.md")
+    p_init.add_argument("--force", action="store_true", help="Overwrite ~/.frontier/FRONTIER.md (after .bak backup) and re-extract skills.zip")
 
     p_bench = sub.add_parser("benchmark", help="Run full-stack micro-benchmarks")
     p_bench.add_argument("--iterations", type=int, default=200)
@@ -1519,6 +1540,12 @@ def _print_clean_error(exc: BaseException, theme: Optional[Any] = None) -> None:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
@@ -1532,6 +1559,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_models(args)
         if args.subcommand == "doctor":
             return cmd_doctor(args)
+        if args.subcommand == "init":
+            return cmd_init(args)
         if args.subcommand == "benchmark":
             return cmd_benchmark(args)
         if args.subcommand == "mcp":

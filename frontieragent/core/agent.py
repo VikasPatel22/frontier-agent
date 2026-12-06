@@ -112,7 +112,10 @@ class FrontierAgent:
 
         extra = [
             base_prompt,
-            "### Core Capabilities",
+            "### Core Capabilities & Intent-Aware Routing",
+            "- **Direct Answer Mode** (questions, explanations, code reviews, single-step lookups): Answer immediately in crisp text/code. Do NOT call `update_tasks`, do NOT create files, and do NOT emit a Completion Walkthrough.",
+            "- **Clarification (`ask_user`)**: Call `ask_user(question, options)` with 2-4 concrete choices ONLY when a build, refactor, or destructive action has genuine ambiguity.",
+            "- **Task Execution Mode** (multi-file builds, refactors, debugging, or 3+ sequential tool calls): Track live progress via `update_tasks` and close with an Antigravity-style Completion Walkthrough (`Summary`, `Changes Made` with `+added -removed`, and `Verification`).",
             "- Use `read_file`, `grep_search`, `find_files`, `list_dir` to inspect code efficiently before editing.",
             "- Use `web_search`, `web_scrape`, `grounded_search` (SearchHarnes) for live up-to-date web docs with zero subscription cost.",
             "- Use `edit_file` for surgical diffs; prefer `verify_workspace` after edits.",
@@ -171,9 +174,19 @@ class FrontierAgent:
         attachments: Optional[List[Attachment]] = None,
         status_cb: Optional[Callable[[str, str], None]] = None,
         action_cb: Optional[Callable[[AgentActionRecord], None]] = None,
+        tasks_cb: Optional[Callable[[List[Dict[str, str]]], None]] = None,
+        ask_user_cb: Optional[Callable[[str, List[str], bool], str]] = None,
         cancel_event: Optional[threading.Event] = None,
         steering_queue: Optional[queue.Queue] = None,
     ) -> TurnResult:
+        self.tools.current_tasks = []
+        self.tools.tasks_cb = tasks_cb
+        self.tools.non_interactive = bool(self.config.non_interactive)
+        if ask_user_cb is not None:
+            self.tools.ask_user_cb = ask_user_cb
+        else:
+            gate = self.tools.engine.approval_gate
+            self.tools.ask_user_cb = getattr(gate, "request_ask_user", None)
         self.sync_context_limit()
         turn_num = len(self.memory.completed_turns) + 1
         cp = self.checkpoint_mgr.create_checkpoint(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -158,12 +159,85 @@ DEFAULT_GLOBAL_FRONTIER_MD = (
 )
 
 
+def get_bundled_resource_dir() -> Path:
+    """Resolve embedded bundle directory across source tree, installed wheel, and PyInstaller _MEIPASS."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        cand = Path(meipass) / "frontieragent" / "bundle"
+        if cand.exists():
+            return cand
+    return Path(__file__).resolve().parent / "bundle"
+
+
+def _has_any_skill_md(skills_dir: Path) -> bool:
+    if not skills_dir.exists():
+        return False
+    return any(True for _ in skills_dir.rglob("SKILL.md"))
+
+
+def hydrate_frontier_home(home_dir: Optional[Path] = None, force: bool = False) -> Dict[str, Any]:
+    """
+    Offline-first hydration of ~/.frontier/FRONTIER.md and ~/.frontier/skills/
+    from embedded release bundle without touching config.json or mcp.json.
+    """
+    import zipfile
+
+    home = Path(home_dir) if home_dir else get_frontier_home()
+    home.mkdir(parents=True, exist_ok=True)
+    bundle = get_bundled_resource_dir()
+    report: Dict[str, Any] = {"frontier_md_updated": False, "skills_extracted": 0}
+
+    bundled_md = bundle / "FRONTIER.md"
+    target_md = home / "FRONTIER.md"
+    if bundled_md.exists() and (force or not target_md.exists()):
+        try:
+            if force and target_md.exists():
+                (home / "FRONTIER.md.bak").write_text(
+                    target_md.read_text(encoding="utf-8", errors="replace"),
+                    encoding="utf-8",
+                )
+            target_md.write_text(bundled_md.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+            report["frontier_md_updated"] = True
+        except OSError:
+            pass
+
+    skills_dir = home / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    bundled_zip = bundle / "skills.zip"
+    if bundled_zip.exists() and (force or not _has_any_skill_md(skills_dir)):
+        try:
+            root_resolved = skills_dir.resolve()
+            with zipfile.ZipFile(bundled_zip, "r") as zf:
+                for member in zf.infolist():
+                    if member.is_dir():
+                        continue
+                    dest = (root_resolved / member.filename).resolve()
+                    try:
+                        dest.relative_to(root_resolved)
+                    except ValueError:
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member, "r") as src_f:
+                        dest.write_bytes(src_f.read())
+                    report["skills_extracted"] = int(report["skills_extracted"]) + 1
+        except Exception:
+            pass
+    return report
+
+
 def ensure_global_frontier_md(home_dir: Optional[Path] = None) -> Path:
-    """Ensure ~/.frontier/FRONTIER.md exists with a concise (<10 lines) starter guide."""
+    """Ensure ~/.frontier/FRONTIER.md exists (preferring embedded release bundle)."""
     home = Path(home_dir) if home_dir else get_frontier_home()
     home.mkdir(parents=True, exist_ok=True)
     target = home / "FRONTIER.md"
     if not target.exists():
+        bundled_md = get_bundled_resource_dir() / "FRONTIER.md"
+        if bundled_md.exists():
+            try:
+                target.write_text(bundled_md.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+                return target
+            except OSError:
+                pass
         try:
             target.write_text(DEFAULT_GLOBAL_FRONTIER_MD, encoding="utf-8")
         except OSError:
@@ -196,6 +270,8 @@ class ConfigManager:
     def __init__(self, home_dir: Optional[Path] = None):
         self.home = Path(home_dir) if home_dir else get_frontier_home()
         self.home.mkdir(parents=True, exist_ok=True)
+        if home_dir is None:
+            hydrate_frontier_home(self.home, force=False)
         self.skills_dir = get_frontier_skills_dir(self.home)
         self.config_path = self.home / "config.json"
         self.trusted_path = self.home / "trusted.json"
@@ -239,6 +315,7 @@ class ConfigManager:
             grounding_threshold=float(merged.get("grounding_threshold", 0.65)),
             auto_compact=bool(merged.get("auto_compact", True)),
             max_steps=int(merged.get("max_steps", 60)),
+            non_interactive=bool(merged.get("non_interactive", False)),
             max_cost_usd=float(merged.get("max_cost_usd", 5.00)),
             max_context_tokens=int(merged.get("max_context_tokens") or 0),
             custom_skills_path=merged.get("custom_skills_path"),

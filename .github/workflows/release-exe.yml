@@ -1,0 +1,54 @@
+name: Build Single-File frontier.exe & Assets
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FrontierAgent and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[all]" pyinstaller
+
+      - name: Verify embedded bundle assets
+        shell: pwsh
+        run: |
+          if (!(Test-Path "frontieragent/bundle/skills.zip") -or !(Test-Path "frontieragent/bundle/FRONTIER.md")) {
+            throw "Missing embedded bundle assets in frontieragent/bundle/"
+          }
+
+      - name: Build single-file frontier.exe
+        run: pyinstaller --noconfirm frontier.spec
+
+      - name: Verify executable smoke checks
+        shell: pwsh
+        run: |
+          .\dist\frontier.exe --version
+          Copy-Item .\dist\frontier.exe .\dist\fnr.exe -Force
+          .\dist\fnr.exe --version
+          .\dist\frontier.exe doctor
+
+      - name: Publish frontier.exe, fnr.exe, skills.zip, and FRONTIER.md to GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: |
+            dist/frontier.exe
+            dist/fnr.exe
+            frontieragent/bundle/skills.zip
+            frontieragent/bundle/FRONTIER.md

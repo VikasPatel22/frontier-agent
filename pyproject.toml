@@ -64,6 +64,8 @@ all = [
 [project.scripts]
 frontier = "frontieragent.cli:main"
 frontieragent = "frontieragent.cli:main"
+fnr = "frontieragent.cli:main"
+
 
 [project.urls]
 Homepage = "https://github.com/VikasPatel22/frontier-agent"
@@ -73,3 +75,6 @@ Issues = "https://github.com/VikasPatel22/frontier-agent/issues"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["frontieragent*"]
+
+[tool.setuptools.package-data]
+frontieragent = ["bundle/*.zip", "bundle/*.md"]

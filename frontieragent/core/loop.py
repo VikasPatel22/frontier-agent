@@ -63,6 +63,10 @@ def _tool_status_label(tool_name: str, args: Dict[str, Any]) -> str:
         return "Capturing browser screenshot..."
     if name == "browser_eval":
         return "Evaluating page DOM..."
+    if name == "ask_user":
+        return "Waiting for user selection..."
+    if name == "update_tasks":
+        return "Updating task checklist..."
     return f"Running {name}..."
 
 
@@ -357,6 +361,9 @@ class CognitiveLoop:
 
         result.thought_text = "\n\n".join(thought_chunks).strip()
         result.thought_duration_s = round(thought_time_s, 1)
+        result.actions = list(result.actions)
+        if hasattr(self.tools, "current_tasks") and self.tools.current_tasks:
+            result.tasks = list(self.tools.current_tasks)
         result.modified_files = sorted(modified_set)
         result.duration_s = round(time.perf_counter() - t0, 2)
         self.memory.completed_turns.append(result)

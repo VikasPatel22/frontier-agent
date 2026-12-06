@@ -272,6 +272,7 @@ class TurnResult:
     thought_text: str = ""
     thought_duration_s: float = 0.0
     actions: List[AgentActionRecord] = field(default_factory=list)
+    tasks: List[Dict[str, str]] = field(default_factory=list)
     modified_files: List[str] = field(default_factory=list)
     grounding: GroundingAuditSummary = field(default_factory=GroundingAuditSummary)
     circuit_tripped: bool = False
@@ -298,6 +299,7 @@ class AgentConfig:
     grounding_threshold: float = 0.65
     auto_compact: bool = True
     max_steps: int = 60
+    non_interactive: bool = False
     max_cost_usd: float = 5.00
     max_context_tokens: int = 0  # 0 = auto-resolve active model's context window
     custom_skills_path: Optional[str] = None

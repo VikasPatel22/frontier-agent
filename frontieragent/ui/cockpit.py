@@ -74,6 +74,15 @@ class ApprovalRequest:
     feedback: Optional[str] = None
 
 
+@dataclass
+class AskUserRequest:
+    question: str
+    options: List[str]
+    allow_custom: bool = True
+    event: threading.Event = None  # type: ignore
+    answer: str = ""
+
+
 class CockpitApprovalGate:
     """
     Thread-safe Human-in-the-Loop gate integrating cleanly with FrontierHarness ToolEngine.
@@ -169,6 +178,19 @@ class CockpitApprovalGate:
         if not approved and fb:
             self.last_rejection_feedback = fb
         return approved
+
+    def request_ask_user(self, question: str, options: List[str], allow_custom: bool = True) -> str:
+        """Prompt user cleanly in ALL autonomy modes via interactive selector (or safe default if non-TTY)."""
+        if not sys.stdin.isatty():
+            first = options[0] if options else "proceed with safest default"
+            return f"[non-interactive] Defaulted to: {first}"
+        if self.ui_queue is not None:
+            evt = threading.Event()
+            req = AskUserRequest(question=question, options=options, allow_custom=allow_custom, event=evt)
+            self.ui_queue.put(("ask_user", req))
+            evt.wait()
+            return req.answer
+        return self.cockpit.prompt_ask_user(question, options, allow_custom=allow_custom)
 
 
 class AgentCockpit:
@@ -568,6 +590,74 @@ class AgentCockpit:
             _erase_printed_rows(header_rows + menu_rows)
             return len(options) - 1, None
 
+    def prompt_ask_user(
+        self,
+        question: str,
+        options: List[str],
+        allow_custom: bool = True,
+    ) -> str:
+        """Render interactive arrow/hotkey selector with optional custom text input."""
+        clean_opts = [o.strip() for o in options if o.strip()][:4]
+        items = [f"{i}. {opt}" for i, opt in enumerate(clean_opts, 1)]
+        custom_idx = -1
+        if allow_custom:
+            custom_idx = len(items)
+            items.append(f"{len(items) + 1}. Other (custom input)")
+        if not items:
+            return input(f"\n  {style(question, fg=self.theme.info, bold=True)}: ").strip()
+
+        cols = shutil.get_terminal_size((100, 30)).columns
+        hdr = f"\n  {style('?', fg=self.theme.info, bold=True)} {style(question, fg=self.theme.subheads, bold=True)}\n"
+        print(hdr)
+        idx = 0
+
+        def _render_choices() -> str:
+            out_l: List[str] = []
+            for i, lbl in enumerate(items):
+                if i == idx:
+                    out_l.append(f"  {style('>', fg=self.theme.info, bold=True)} {style(lbl, fg=self.theme.info, bold=True)}")
+                else:
+                    out_l.append(f"    {style(lbl, fg='#c9d1d9')}")
+            out_l.append(f"\n  {style('↑/↓ or 1-' + str(len(items)) + ' · enter Confirm', fg=self.theme.dim)}")
+            return "\n".join(out_l)
+
+        body = _render_choices()
+        print(body)
+
+        def _cleanup(extra_rows: int = 0) -> None:
+            _erase_printed_rows(_count_printed_rows(hdr, cols) + _count_printed_rows(body, cols) + extra_rows)
+
+        chosen_idx = 0
+        try:
+            while True:
+                k = poll_key(non_blocking=False)
+                if k in ("UP", "DOWN"):
+                    idx = (idx - 1) % len(items) if k == "UP" else (idx + 1) % len(items)
+                    _erase_printed_rows(_count_printed_rows(body, cols))
+                    body = _render_choices()
+                    print(body)
+                elif isinstance(k, str) and k.isdigit() and 1 <= int(k) <= len(items):
+                    chosen_idx = int(k) - 1
+                    break
+                elif k == "ENTER":
+                    chosen_idx = idx
+                    break
+                elif k == "ESC":
+                    _cleanup()
+                    return clean_opts[0] if clean_opts else "Cancelled"
+        except KeyboardInterrupt:
+            _cleanup()
+            return clean_opts[0] if clean_opts else "Cancelled"
+
+        if allow_custom and chosen_idx == custom_idx:
+            p_str = f"\n  {style('Custom answer:', fg=self.theme.warning, bold=True)} "
+            custom_val = input(p_str).strip()
+            _cleanup(_count_printed_rows(p_str + custom_val, cols))
+            return custom_val or (clean_opts[0] if clean_opts else "")
+
+        _cleanup()
+        return clean_opts[chosen_idx] if chosen_idx < len(clean_opts) else ""
+
     def prompt_file_approval(
         self,
         file_path: str,
@@ -701,6 +791,9 @@ class AgentCockpit:
         def _action_cb(rec: AgentActionRecord) -> None:
             ui_queue.put(("action", rec))
 
+        def _tasks_cb(task_list: List[Dict[str, str]]) -> None:
+            ui_queue.put(("tasks", task_list))
+
         def _worker() -> None:
             try:
                 holder["turn"] = agent.run(
@@ -708,6 +801,7 @@ class AgentCockpit:
                     attachments=attachments,
                     status_cb=_status_cb,
                     action_cb=_action_cb,
+                    tasks_cb=_tasks_cb,
                     cancel_event=cancel_event,
                     steering_queue=steering_queue,
                 )
@@ -721,6 +815,7 @@ class AgentCockpit:
 
         status_text = "Loading workspace & skills..."
         completed_actions: List[AgentActionRecord] = []
+        live_tasks: List[Dict[str, str]] = []
         queued_next_turns: List[str] = []
         live_buf = ""
         turn_tips = self._shuffled_tips_for_turn()
@@ -755,6 +850,17 @@ class AgentCockpit:
                 sum_budget = max(8, cols - len(last.tool_name) - 6)
                 styled_sum = style_action_summary(last, self.theme, muted_fg=muted_grey, max_width=sum_budget)
                 lines.append(f" {st_dot} {style(last.tool_name, fg=self.theme.warning, bold=True)} {styled_sum}")
+
+            if live_tasks:
+                for t_item in live_tasks[:6]:
+                    st_t = t_item.get("status", "pending")
+                    title_t = str(t_item.get("title") or "")[:max(12, cols - 8)]
+                    if st_t == "completed":
+                        lines.append(f"   {style('✓', fg=self.theme.success, bold=True)} {style(title_t, fg=muted_grey)}")
+                    elif st_t == "in_progress":
+                        lines.append(f"   {style('●', fg=self.theme.info, bold=True)} {style(title_t, fg=self.theme.subheads, bold=True)}")
+                    else:
+                        lines.append(f"   {style('○', fg=muted_grey)} {style(title_t, fg=muted_grey)}")
 
             elapsed_now = int(time.perf_counter() - stage_started_at)
             lines.append(self._shimmer_line(status_text, offset, frame_idx, elapsed_s=elapsed_now))
@@ -817,6 +923,13 @@ class AgentCockpit:
                             stage_started_at = time.perf_counter()
                     elif ev_type == "action":
                         completed_actions.append(ev_val)
+                    elif ev_type == "tasks":
+                        live_tasks = list(ev_val or [])
+                    elif ev_type == "ask_user":
+                        _clear_zone()
+                        qreq: AskUserRequest = ev_val
+                        qreq.answer = self.prompt_ask_user(qreq.question, qreq.options, allow_custom=qreq.allow_custom)
+                        qreq.event.set()
                     elif ev_type == "approval":
                         _clear_zone()
                         req: ApprovalRequest = ev_val

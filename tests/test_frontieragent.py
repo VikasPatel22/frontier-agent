@@ -150,7 +150,8 @@ class TestFrontierAgentSuite(unittest.TestCase):
         global_md_path = self.cfg_mgr.home / "FRONTIER.md"
         self.assertTrue(global_md_path.exists())
         global_lines = global_md_path.read_text(encoding="utf-8").splitlines()
-        self.assertLess(len(global_lines), 10)
+        self.assertGreaterEqual(len(global_lines), 5)
+        self.assertIn("FRONTIER.md", global_md_path.read_text(encoding="utf-8"))
 
         # User customizations with multiple H1/H2 headings to ~/.frontier/FRONTIER.md are preserved and loaded inside <frontier_md>
         global_md_path.write_text(
@@ -2245,6 +2246,110 @@ class TestFrontierAgentSuite(unittest.TestCase):
                 srv_sock.close()
             except Exception:
                 pass
+
+    # 34. Stage 1: ask_user, update_tasks, --non-interactive & fnr CLI alias
+    def test_stage1_ask_user_update_tasks_and_fnr_alias(self) -> None:
+        from frontieragent.cli import build_parser, _collect_cli_overrides
+        from frontieragent.models.base import BaseModelAdapter
+        from frontieragent.ui.cockpit import AgentCockpit
+
+        # Verify fnr entry point exists in pyproject.toml alongside frontier & frontieragent
+        pyproj = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('frontier = "frontieragent.cli:main"', pyproj)
+        self.assertIn('frontieragent = "frontieragent.cli:main"', pyproj)
+        self.assertIn('fnr = "frontieragent.cli:main"', pyproj)
+
+        # Verify --non-interactive CLI override propagates
+        parsed = build_parser().parse_args(["--non-interactive", "run", "hi"])
+        self.assertTrue(_collect_cli_overrides(parsed).get("non_interactive"))
+
+        # Interactive prompt_ask_user arrow navigation & hotkey
+        import io, sys
+        from contextlib import redirect_stdout
+        import frontieragent.ui.cockpit as ck_mod
+        cockpit = AgentCockpit(workspace=self.workspace)
+        orig_poll = ck_mod.poll_key
+        orig_tty = sys.stdin.isatty
+        try:
+            keys = iter(["DOWN", "ENTER"])
+            ck_mod.poll_key = lambda non_blocking=False: next(keys, "ENTER")
+            sys.stdin.isatty = lambda: True  # type: ignore
+            with redirect_stdout(io.StringIO()):
+                choice = cockpit.prompt_ask_user("Select DB engine", ["SQLite", "PostgreSQL", "DuckDB"], allow_custom=True)
+            self.assertEqual(choice, "PostgreSQL")
+        finally:
+            ck_mod.poll_key = orig_poll
+            sys.stdin.isatty = orig_tty
+
+        # Non-interactive ask_user + update_tasks end-to-end inside PLAN mode
+        cfg = self.cfg_mgr.load_config(overrides={"provider": "openai", "mode": "plan", "non_interactive": True})
+        agent = FrontierAgent(workspace=self.workspace, config=cfg, config_mgr=self.cfg_mgr)
+        task_updates: List[List[Dict[str, str]]] = []
+
+        class _Stage1Adapter(BaseModelAdapter):
+            provider_name = "custom"
+
+            def __init__(self) -> None:
+                super().__init__(model="gpt-4o", api_key="k", api_base="http://localhost")
+                self.step = 0
+
+            def chat(self, messages, tools=None, effort=None, temperature=0.2) -> ModelResponse:
+                self.step += 1
+                if self.step == 1:
+                    return ModelResponse(tool_calls=[
+                        ToolCallRequest(id="u1", name="ask_user", arguments={"question": "Pick stack?", "options": ["FastAPI", "Flask"]}),
+                        ToolCallRequest(id="u2", name="update_tasks", arguments={"tasks": [{"id": "1", "title": "Inspect layout", "status": "in_progress"}]}),
+                    ])
+                if self.step == 2:
+                    return ModelResponse(tool_calls=[
+                        ToolCallRequest(id="u3", name="update_tasks", arguments={"tasks": [{"id": "1", "title": "Inspect layout", "status": "completed"}]}),
+                    ])
+                return ModelResponse(content="Selected FastAPI cleanly and completed checklist.")
+
+        try:
+            agent.set_model_adapter(_Stage1Adapter())
+            turn = agent.run("Plan backend cleanly", tasks_cb=lambda tl: task_updates.append(tl))
+            self.assertEqual(turn.final_answer, "Selected FastAPI cleanly and completed checklist.")
+            self.assertTrue(any("non-interactive" in (a.detail or "").lower() or "FastAPI" in (a.detail or "") for a in turn.actions if a.tool_name == "ask_user"))
+            self.assertEqual(len(task_updates), 2)
+            self.assertEqual(turn.tasks[0]["status"], "completed")
+        finally:
+            agent.close()
+
+    # 35. Stage 2 Release Bundle: Offline Hydration of skills.zip & FRONTIER.md While Preserving Configs
+    def test_stage2_offline_bundle_hydration_preserves_configs(self) -> None:
+        import shutil
+        from frontieragent.config import get_bundled_resource_dir, hydrate_frontier_home
+
+        bdir = get_bundled_resource_dir()
+        self.assertTrue((bdir / "skills.zip").exists())
+        self.assertTrue((bdir / "FRONTIER.md").exists())
+
+        fresh_home = Path(tempfile.mkdtemp(prefix="frontier-hydrate-"))
+        try:
+            cfg_file = fresh_home / "config.json"
+            mcp_file = fresh_home / "mcp.json"
+            cfg_file.write_text('{"provider":"custom","model":"glm-5.3-flash"}', encoding="utf-8")
+            mcp_file.write_text('{"mcpServers":{"demo":{"url":"http://127.0.0.1:9999"}}}', encoding="utf-8")
+
+            # Initial auto-hydration populates missing FRONTIER.md and extracts skills.zip offline
+            rep = hydrate_frontier_home(fresh_home, force=False)
+            self.assertTrue(rep["frontier_md_updated"])
+            self.assertGreater(rep["skills_extracted"], 0)
+            self.assertTrue((fresh_home / "FRONTIER.md").exists())
+            self.assertTrue(any((fresh_home / "skills").rglob("SKILL.md")))
+            # Existing config.json & mcp.json are completely untouched
+            self.assertIn("glm-5.3-flash", cfg_file.read_text(encoding="utf-8"))
+            self.assertIn("demo", mcp_file.read_text(encoding="utf-8"))
+
+            # Force re-hydrate creates FRONTIER.md.bak backup while still preserving config.json & mcp.json
+            (fresh_home / "FRONTIER.md").write_text("# Old Custom", encoding="utf-8")
+            rep2 = hydrate_frontier_home(fresh_home, force=True)
+            self.assertTrue(rep2["frontier_md_updated"])
+            self.assertEqual((fresh_home / "FRONTIER.md.bak").read_text(encoding="utf-8"), "# Old Custom")
+            self.assertIn("Gravitas", (fresh_home / "FRONTIER.md").read_text(encoding="utf-8"))
+        finally:
+            shutil.rmtree(fresh_home, ignore_errors=True)
 
 
 if __name__ == "__main__":

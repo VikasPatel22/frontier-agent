@@ -45,40 +45,74 @@
 
 ---
 
-## Quickstart
+## Quickstart & Download Sources
 
-### Minimal Core (Zero-Bloat, System Chrome/Edge CDP)
+### Zero-Setup Universal One-Line Installers (Recommended)
 
-```bash
-pip install frontieragent
-frontier
-```
-
-### Full Everything (`[docs]` + `[browser]` Playwright + Chromium Binary)
-
-**macOS / Linux / Git Bash:**
-```bash
-pip install --upgrade "frontieragent[all]" && python -m playwright install chromium
-```
+Automatically installs or upgrades `frontier` + `fnr` (standalone `frontier.exe` on Windows / `frontieragent[all]` + Chromium on macOS & Linux), syncs `FRONTIER.md` + `skills.zip` into `~/.frontier/`, preserves `config.json` & `mcp.json`, installs `git` & `node` if missing, and installs the `FrontierAgent AI` VS Code extension when `code` CLI is available:
 
 **Windows (PowerShell):**
 ```powershell
+irm https://builtbyvikas.pages.dev/install.ps1 | iex
+```
+
+**Windows (CMD):**
+```bat
+curl -fsSL https://builtbyvikas.pages.dev/install.bat -o %TEMP%\install.bat && %TEMP%\install.bat
+```
+
+**macOS / Linux / Git Bash / WSL (Bash / Zsh):**
+```bash
+curl -fsSL https://builtbyvikas.pages.dev/install.sh | bash
+```
+
+### Standalone Release Binaries & Offline Bundles
+
+Download standalone single-file Windows executables (`frontier.exe`, `fnr.exe`) and bundled workspace assets (`skills.zip`, `FRONTIER.md`) directly from [GitHub Releases](https://github.com/VikasPatel22/frontier-agent/releases/latest):
+
+```powershell
+frontier --version    # or shorter alias: fnr --version
+frontier init         # offline extraction of bundled skills.zip + FRONTIER.md into ~/.frontier/
+frontier doctor       # verify engines, packages & environment health
+```
+
+### PyPI (`pip`) Installs
+
+**Minimal Core (Zero-Bloat, System Chrome/Edge CDP):**
+```bash
+pip install frontieragent
+frontier   # or: fnr
+```
+
+**Full Everything (`[docs]` + `[browser]` Playwright + Chromium Binary):**
+```bash
+# macOS / Linux / Git Bash
+pip install --upgrade "frontieragent[all]" && python -m playwright install chromium
+```
+```powershell
+# Windows (PowerShell)
 pip install --upgrade "frontieragent[all]"; if ($?) { python -m playwright install chromium }
 ```
 
-### Editable Source Install
+### Direct GitHub & Editable Source Install
 
 ```bash
+# Direct install from GitHub main
+pip install "frontieragent[all] @ git+https://github.com/VikasPatel22/frontier-agent.git"
+
+# Editable source checkout
 git clone https://github.com/VikasPatel22/frontier-agent.git
 cd frontier-agent
 pip install -e ".[all]"
 python -m playwright install chromium
 ```
 
-### Full Stack + VS Code Extension (`frontier-agent-vscode` v0.3.0)
+### Full Stack + VS Code Extension (`VikasPatel22.frontieragent-ai` v0.3.0)
+
+- **VS Code Extension ID:** `VikasPatel22.frontieragent-ai` (install from Marketplace UI, [GitHub Releases](https://github.com/VikasPatel22/frontier-agent-vscode/releases/latest) `frontieragent-ai-0.3.0.vsix`, or build from source):
 
 ```bash
-pip install --upgrade "frontieragent[all]" && python -m playwright install chromium && git clone https://github.com/VikasPatel22/frontier-agent-vscode.git && cd frontier-agent-vscode && npm install && npx @vscode/vsce package --no-dependencies && code --install-extension ./frontieragent-0.3.0.vsix --force
+git clone https://github.com/VikasPatel22/frontier-agent-vscode.git && cd frontier-agent-vscode && npm install && npm test && npx @vscode/vsce package --no-dependencies && code --install-extension ./frontieragent-ai-0.3.0.vsix --force
 ```
 
 All provider configs, MCP server manifests (`~/.frontier/mcp.json`), sessions, and modular skills are saved cleanly under `~/.frontier/` (`~/.frontier/skills/`).

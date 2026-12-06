@@ -53,6 +53,8 @@ _READ_ONLY_TOOLS = {
     "get_task_status",
     "list_skills",
     "use_skill",
+    "ask_user",
+    "update_tasks",
     "browser_open",
     "browser_snapshot",
     "browser_screenshot",
@@ -82,6 +84,10 @@ class UnifiedToolRegistry:
         self.mcp = mcp
         self.browser = BrowserController(workspace=self.workspace)
         self._pending_attachments: List[Attachment] = []
+        self.current_tasks: List[Dict[str, str]] = []
+        self.ask_user_cb: Optional[Callable[[str, List[str], bool], str]] = None
+        self.tasks_cb: Optional[Callable[[List[Dict[str, str]]], None]] = None
+        self.non_interactive: bool = False
         self.engine = ToolEngine(
             workspace_roots=[self.workspace],
             default_cwd=str(self.workspace),
@@ -421,6 +427,47 @@ class UnifiedToolRegistry:
                         },
                     },
                 },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "ask_user",
+                        "description": "Prompt the user with 2-4 concrete options (and optional custom input) ONLY when a build, refactor, or destructive action has genuine ambiguity.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "question": {"type": "string", "description": "Concise clarifying question"},
+                                "options": {"type": "array", "items": {"type": "string"}, "description": "2-4 concrete choices"},
+                                "allow_custom": {"type": "boolean", "default": True},
+                            },
+                            "required": ["question", "options"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "update_tasks",
+                        "description": "Update live task checklist during multi-step builds, refactors, debugging, or 3+ sequential tool calls (do NOT use for simple Q&A/lookups).",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "tasks": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "id": {"type": "string"},
+                                            "title": {"type": "string"},
+                                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                                        },
+                                        "required": ["id", "title", "status"],
+                                    },
+                                }
+                            },
+                            "required": ["tasks"],
+                        },
+                    },
+                },
             ]
 
         if self.skills is not None:
@@ -496,6 +543,59 @@ class UnifiedToolRegistry:
         step_index: int = 1,
     ) -> tuple[bool, str, Optional[str], AgentActionRecord]:
         """Execute a tool with mode guard, diff calculation, and telemetry recording."""
+        if tool_name == "ask_user":
+            question = str(args.get("question") or "").strip()
+            raw_opts = [str(o).strip() for o in (args.get("options") or []) if str(o).strip()]
+            allow_custom = bool(args.get("allow_custom", True))
+            t_q = time.perf_counter()
+            if self.non_interactive or self.ask_user_cb is None:
+                default_choice = raw_opts[0] if raw_opts else "proceed with safest default"
+                ans = f"[non-interactive] Skipped ask_user prompt; defaulted to: {default_choice}"
+            else:
+                ans = self.ask_user_cb(question, raw_opts, allow_custom)
+            rec = AgentActionRecord(
+                step_index=step_index,
+                tool_name="ask_user",
+                category="ui",
+                summary=question[:60] or "ask_user",
+                target=question[:60],
+                success=True,
+                duration_ms=(time.perf_counter() - t_q) * 1000.0,
+                detail=f"User selected: {ans}",
+            )
+            return True, ans, None, rec
+
+        if tool_name == "update_tasks":
+            raw_tasks = args.get("tasks") or []
+            norm_tasks: List[Dict[str, str]] = []
+            for idx_t, item in enumerate(raw_tasks, 1):
+                if not isinstance(item, dict):
+                    continue
+                st = str(item.get("status") or "pending").lower()
+                if st not in ("pending", "in_progress", "completed"):
+                    st = "pending"
+                norm_tasks.append({
+                    "id": str(item.get("id") or idx_t),
+                    "title": str(item.get("title") or "").strip() or f"Task {idx_t}",
+                    "status": st,
+                })
+            self.current_tasks = norm_tasks
+            if self.tasks_cb is not None:
+                self.tasks_cb(list(norm_tasks))
+            done_n = sum(1 for t in norm_tasks if t["status"] == "completed")
+            msg = f"Updated checklist: {done_n}/{len(norm_tasks)} completed."
+            rec = AgentActionRecord(
+                step_index=step_index,
+                tool_name="update_tasks",
+                category="ui",
+                summary=f"{done_n}/{len(norm_tasks)} tasks",
+                target="tasks",
+                success=True,
+                duration_ms=0.5,
+                detail="\n".join(f"[{t['status']}] {t['title']}" for t in norm_tasks),
+            )
+            return True, msg, None, rec
+
         if tool_name in ("browser_open", "browser_snapshot", "browser_act", "browser_screenshot", "browser_eval"):
             if mode == AutonomyMode.PLAN and tool_name in _MUTATING_TOOLS:
                 err = f"Blocked in PLAN mode: '{tool_name}' mutates browser state."
