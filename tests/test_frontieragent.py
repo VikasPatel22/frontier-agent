@@ -2351,6 +2351,75 @@ class TestFrontierAgentSuite(unittest.TestCase):
         finally:
             shutil.rmtree(fresh_home, ignore_errors=True)
 
+    # 36. v0.4.0: Validated subdir cwd in run_command, workspace-safe cd unwrapping & pinned Checklist
+    def test_v040_subdir_cwd_validation_loop_error_context_and_pinned_checklist(self) -> None:
+        import shutil
+        from frontieragent.ui.cockpit import AgentCockpit, CockpitApprovalGate
+
+        ws = Path(tempfile.mkdtemp(prefix="fa_v040_"))
+        try:
+            sub = ws / "api-sub"
+            sub.mkdir(parents=True, exist_ok=True)
+            cfg_home = Path(tempfile.mkdtemp(prefix="fa_home_v040_"))
+            cfg_mgr = ConfigManager(home_dir=cfg_home)
+            agent = FrontierAgent(workspace=ws, config_mgr=cfg_mgr)
+
+            # Live OS runtime & subdir guidance present in system prompt
+            sys_txt = agent.memory.messages[0].content
+            self.assertIn("Runtime Environment", sys_txt)
+            self.assertIn('cwd="subdir"', sys_txt)
+
+            # Valid subdir cwd runs inside api-sub
+            ok, out, err, rec = agent.tools.execute(
+                tool_name="run_command",
+                args={"command": "python -c \"import os; print(os.path.basename(os.getcwd()))\"", "cwd": "api-sub"},
+                mode=AutonomyMode.YOLO,
+                step_index=1,
+            )
+            self.assertTrue(ok, f"Expected subdir run_command to pass, got err={err}, out={out}")
+            self.assertIn("api-sub", out)
+
+            # Traversal cwd outside workspace is rejected
+            ok_esc, _, err_esc, _ = agent.tools.execute(
+                tool_name="run_command",
+                args={"command": "echo hi", "cwd": ".."},
+                mode=AutonomyMode.YOLO,
+                step_index=2,
+            )
+            self.assertFalse(ok_esc)
+            self.assertIn("Security violation", err_esc or "")
+
+            # CockpitApprovalGate allows workspace-internal cd + safe test command in AUTO mode, blocks escape
+            cockpit = AgentCockpit(workspace=ws)
+            gate = CockpitApprovalGate(
+                cockpit=cockpit,
+                mode_getter=lambda: AutonomyMode.AUTO,
+                mode_setter=lambda m: None,
+                workspace=ws,
+            )
+            self.assertTrue(gate.request_command("cd api-sub && python -m unittest tests/test_app.py", cwd=str(ws)))
+            self.assertFalse(gate.request_command("cd .. && python -m unittest", cwd=str(ws)))
+
+            # Pinned Checklist appears cleanly in render_turn_trace even with many actions
+            from frontieragent.ui.coalescer import render_turn_trace
+            t_res = TurnResult(
+                user_prompt="build",
+                tasks=[
+                    {"id": "1", "title": "Build API", "status": "completed"},
+                    {"id": "2", "title": "Run tests", "status": "in_progress"},
+                ],
+                final_answer="Done",
+            )
+            rendered = render_turn_trace(t_res, cockpit.theme)
+            self.assertIn("Checklist:", rendered)
+            self.assertIn("Build API", rendered)
+            self.assertIn("Run tests", rendered)
+            agent.close()
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+            if "cfg_home" in locals():
+                shutil.rmtree(cfg_home, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

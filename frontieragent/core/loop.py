@@ -287,11 +287,17 @@ class CognitiveLoop:
                 )
 
                 # Feed step into LoopCircuit governor (count LLM response tokens/cost once per step)
+                effective_err = err if not ok else None
+                if not ok and tc.name == "run_command" and effective_err and out:
+                    if effective_err.startswith("Exit code ") and " — " not in effective_err and ": " not in effective_err:
+                        out_lines = [ln.strip() for ln in str(out).splitlines() if ln.strip() and ln.strip() != "[STDERR]"]
+                        if out_lines:
+                            effective_err = f"{effective_err}: {' | '.join(out_lines[-2:])[:160]}"
                 intervention = self.circuit.record(
                     tool_name=tc.name,
                     arguments=tc.arguments,
                     result=out if ok else None,
-                    error=err if not ok else None,
+                    error=effective_err,
                     cost_usd=step_cost if tc_idx == 0 else 0.0,
                     tokens_used=step_tokens if tc_idx == 0 else 0,
                 )

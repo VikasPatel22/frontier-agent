@@ -331,11 +331,12 @@ class UnifiedToolRegistry:
                 "type": "function",
                 "function": {
                     "name": "run_command",
-                    "description": "Execute shell command inside workspace (or Docker sandbox if enabled).",
+                    "description": "Execute shell command inside workspace (or a validated relative subdirectory via cwd).",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "command": {"type": "string"},
+                            "cwd": {"type": "string", "description": "Optional relative subdirectory within workspace root."},
                             "timeout_seconds": {"type": "number", "default": 30.0},
                         },
                         "required": ["command"],
@@ -719,6 +720,21 @@ class UnifiedToolRegistry:
         if tool_name in ("read_file", "edit_file", "write_file", "list_dir", "grep_search", "find_files") and "path" in norm_args:
             raw_p = Path(str(norm_args["path"]))
             norm_args["path"] = str(raw_p if raw_p.is_absolute() else (self.workspace / raw_p).resolve())
+        if tool_name in ("run_command", "start_background") and norm_args.get("cwd"):
+            try:
+                norm_args["cwd"] = str(self.engine.fs.resolve_and_validate_dir(str(norm_args["cwd"])))
+            except Exception as cwd_exc:
+                err_msg = str(cwd_exc)
+                rec = AgentActionRecord(
+                    step_index=step_index,
+                    tool_name=tool_name,
+                    category="command",
+                    summary=f"Invalid cwd '{norm_args['cwd']}'",
+                    target=str(norm_args["cwd"]),
+                    success=False,
+                    detail=err_msg,
+                )
+                return False, "", err_msg, rec
 
         adds, dels = 0, 0
         if tool_name in ("edit_file", "write_file") and "path" in norm_args:

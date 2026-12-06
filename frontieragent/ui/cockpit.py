@@ -95,11 +95,13 @@ class CockpitApprovalGate:
         mode_getter: Callable[[], AutonomyMode],
         mode_setter: Callable[[AutonomyMode], None],
         ui_queue: Optional[queue.Queue] = None,
+        workspace: Optional[Path] = None,
     ):
         self.cockpit = cockpit
         self.mode_getter = mode_getter
         self.mode_setter = mode_setter
         self.ui_queue = ui_queue
+        self.workspace = Path(workspace).resolve() if workspace else None
         self.last_rejection_feedback: Optional[str] = None
 
     def request_file_edit(
@@ -143,10 +145,33 @@ class CockpitApprovalGate:
 
     def request_command(self, command: str, cwd: Optional[str] = None) -> bool:
         mode = self.mode_getter()
-        cmd_l = command.strip().lower()
-        safe_prefixes = ("git status", "git diff", "git log", "ls", "dir", "pytest", "python -m pytest")
+        cmd_check = command.strip()
+        # Allow leading workspace-internal `cd <subdir> && ...` / `Set-Location <subdir>; ...` when evaluating safe commands
+        cd_match = re.match(
+            r'^(?:cd\s+(?:/d\s+)?|Set-Location\s+)(["\']?)(.+?)\1\s*(?:&&|;)\s*(.+)$',
+            cmd_check,
+            flags=re.IGNORECASE,
+        )
+        if cd_match:
+            sub_target = cd_match.group(2).strip()
+            rest_cmd = cd_match.group(3).strip()
+            base_dir = Path(cwd or self.workspace or Path.cwd()).resolve()
+            cand_dir = (Path(sub_target) if Path(sub_target).is_absolute() else (base_dir / sub_target)).resolve()
+            try:
+                cand_dir.relative_to(base_dir)
+                cmd_check = rest_cmd
+            except ValueError:
+                cmd_check = command.strip()
+
+        cmd_l = cmd_check.lower()
+        safe_prefixes = (
+            "git status", "git diff", "git log", "git show",
+            "ls", "dir", "pwd", "echo ",
+            "pytest", "python -m pytest", "python -m unittest",
+            "npm test", "npm run typecheck", "npm run test", "node --test", "npx tsc --noemit",
+        )
         is_safe_cmd = any(cmd_l.startswith(p) for p in safe_prefixes) and not any(
-            bad in cmd_l for bad in ("rm -rf", "del /s", "push --force", "reset --hard")
+            bad in cmd_l for bad in ("rm -rf", "del /s", "push --force", "reset --hard", "remove-item -recurse")
         )
         if mode == AutonomyMode.YOLO:
             return True

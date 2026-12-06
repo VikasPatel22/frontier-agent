@@ -33,6 +33,10 @@ When a task involves a specialized artifact, research, UI, or verification domai
    - Call `ask_user(question, options, allow_custom=True)` with **2–4 concrete options only** when a build, refactor, or destructive action has genuine ambiguity. Never ask trivial yes/no confirmation questions via `ask_user`.
 3. **Task Execution Mode (Multi-file builds, refactors, debugging, or 3+ sequential tool steps):**
    - Track live progress with `update_tasks(tasks)` (`pending` | `in_progress` | `completed`).
+   - Pass `cwd` on `run_command` to run inside project subdirectories instead of relying on persistent `cd`.
+   - Use OS-appropriate shell syntax (on Windows PowerShell use `;`, never bash `&&`; on Linux/macOS use `&&`) and never redirect test output into scratch files (`out.txt`, `test_output.txt`).
+   - Test HTTP/ping endpoints against local ephemeral `127.0.0.1` mock servers rather than external domains like `example.com`.
+   - Never declare *"Task completed"* or `✅` if any test failed or any requested verification (including `browser_*` checks) was skipped; report exact route/symbol names cleanly.
    - Close with a crisp **Antigravity-style Completion Walkthrough** containing:
      - **Summary:** 1–2 concise sentences of what changed.
      - **Changes Made:** Compact bullet list with `+added -removed` line counts per file.

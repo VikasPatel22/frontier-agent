@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import platform
 import queue
 import threading
 from pathlib import Path
@@ -110,16 +112,24 @@ class FrontierAgent:
         skills_ctx = self.skills.build_system_prompt_section()
         lessons = self.memory.load_recent_lessons()
 
+        os_name = platform.system() or "Unknown"
+        shell_hint = (
+            "Windows (`run_command` executes in cmd/COMSPEC; pass `cwd=\"subdir\"` for subdirectories; if invoking PowerShell use `;` rather than `&&`)"
+            if os_name.lower().startswith("win")
+            else f"{os_name} (`run_command` executes in POSIX sh; pass `cwd=\"subdir\"` for subdirectories)"
+        )
         extra = [
             base_prompt,
             "### Core Capabilities & Intent-Aware Routing",
+            f"- **Runtime Environment**: OS={os_name} ({platform.release()}), Workspace=`{self.workspace}`, Shell={shell_hint}.",
             "- **Direct Answer Mode** (questions, explanations, code reviews, single-step lookups): Answer immediately in crisp text/code. Do NOT call `update_tasks`, do NOT create files, and do NOT emit a Completion Walkthrough.",
             "- **Clarification (`ask_user`)**: Call `ask_user(question, options)` with 2-4 concrete choices ONLY when a build, refactor, or destructive action has genuine ambiguity.",
             "- **Task Execution Mode** (multi-file builds, refactors, debugging, or 3+ sequential tool calls): Track live progress via `update_tasks` and close with an Antigravity-style Completion Walkthrough (`Summary`, `Changes Made` with `+added -removed`, and `Verification`).",
             "- Use `read_file`, `grep_search`, `find_files`, `list_dir` to inspect code efficiently before editing.",
             "- Use `web_search`, `web_scrape`, `grounded_search` (SearchHarnes) for live up-to-date web docs with zero subscription cost.",
             "- Use `edit_file` for surgical diffs; prefer `verify_workspace` after edits.",
-            "- Never fabricate numbers, test results, file contents, or versions not directly observed.",
+            "- Never redirect test output to scratch files (`out.txt`, `test_output.txt`), never depend on external URLs like `example.com` in unit tests (spin up a local `127.0.0.1` mock server instead), and never mark a task completed or passing if any test failed or requested `browser_*` checks were skipped.",
+            "- Never fabricate numbers, test results, routes, file contents, or versions not directly observed.",
         ]
         if global_md:
             f_path = shorten_path(self.config_mgr.home / "FRONTIER.md")

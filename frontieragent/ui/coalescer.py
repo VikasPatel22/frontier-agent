@@ -274,6 +274,18 @@ def render_turn_trace(turn: TurnResult, theme: Theme, expanded: bool = False) ->
                     g_lines[-1] += style(" (ctrl+o to expand)", fg=theme.dim)
                 lines.extend(g_lines)
 
+    if getattr(turn, "tasks", None):
+        lines.append(f" {style('Checklist:', fg=theme.subheads, bold=True)}")
+        for t_item in turn.tasks[:8]:
+            st_t = str(t_item.get("status") or "pending")
+            title_t = str(t_item.get("title") or "")
+            if st_t == "completed":
+                lines.append(f"   {style('✓', fg=theme.success, bold=True)} {style(title_t, fg=theme.dim)}")
+            elif st_t == "in_progress":
+                lines.append(f"   {style('●', fg=theme.info, bold=True)} {style(title_t, fg=theme.subheads, bold=True)}")
+            else:
+                lines.append(f"   {style('○', fg=theme.dim)} {style(title_t, fg=theme.dim)}")
+
     if turn.interventions:
         for inv in turn.interventions:
             lines.append(f" {style('▲ LoopCircuit:', fg=theme.warning, bold=True)} {style(inv, fg=theme.warning)}")
