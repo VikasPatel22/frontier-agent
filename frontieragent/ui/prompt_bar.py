@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+import zlib
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -72,7 +74,7 @@ def _win_shift_pressed() -> bool:
         return False
     try:
         import ctypes
-        return bool(ctypes.windll.user32.GetKeyState(0x10) & 0x8000)
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x10) & 0x8000)
     except Exception:
         return False
 
@@ -277,8 +279,10 @@ class _WinCtrlVWatcher:
         try:
             import ctypes
             u32 = ctypes.windll.user32
-            self.anchor_hwnd = int(u32.GetForegroundWindow() or 0)
-            self.anchor_title = _win_window_text(self.anchor_hwnd)
+            fg = int(u32.GetForegroundWindow() or 0)
+            if fg:
+                self.anchor_hwnd = fg
+                self.anchor_title = _win_window_text(fg)
             if clear_key_edge:
                 u32.GetAsyncKeyState(0x56)
                 self._v_was_down = bool(u32.GetAsyncKeyState(0x56) & 0x8000)
@@ -289,8 +293,12 @@ class _WinCtrlVWatcher:
         self._last_paste_ts = time.monotonic()
 
     def poll_swallowed_ctrl_v(self) -> bool:
-        if not self.enabled or not self.anchor_hwnd:
+        if not self.enabled:
             return False
+        if not self.anchor_hwnd:
+            self.refresh_focus(clear_key_edge=True)
+            if not self.anchor_hwnd:
+                return False
         if (time.monotonic() - self._last_paste_ts) < 0.35:
             return False
         try:
@@ -298,20 +306,22 @@ class _WinCtrlVWatcher:
             import msvcrt
             u32 = ctypes.windll.user32
             fg = int(u32.GetForegroundWindow() or 0)
-            if fg != self.anchor_hwnd or _win_window_text(fg) != self.anchor_title:
+            cur_title = _win_window_text(fg) if fg else ""
+            if fg != self.anchor_hwnd or (self.anchor_title and cur_title != self.anchor_title):
                 self._v_was_down = False
                 return False
 
-            v_down = bool(u32.GetAsyncKeyState(0x56) & 0x8000)
-            edge_pressed = v_down and not self._v_was_down
+            v_state = u32.GetAsyncKeyState(0x56)
+            v_down = bool(v_state & 0x8000)
+            v_tapped = bool(v_state & 0x0001)
+            edge_pressed = (v_down or v_tapped) and not self._v_was_down
             self._v_was_down = v_down
             if not edge_pressed:
                 return False
 
-            ctrl_down = bool(u32.GetKeyState(0x11) & 0x8000)
-            alt_down = bool(u32.GetKeyState(0x12) & 0x8000)
-            shift_down = bool(u32.GetKeyState(0x10) & 0x8000)
-            if not ctrl_down or alt_down or shift_down:
+            ctrl_down = bool(u32.GetAsyncKeyState(0x11) & 0x8000)
+            alt_down = bool(u32.GetAsyncKeyState(0x12) & 0x8000)
+            if not ctrl_down or alt_down:
                 return False
 
             # Yield briefly: if terminal forwarded \x16 or pasted text into stdin, let stdin handle it
@@ -457,8 +467,9 @@ def _win_clipboard_fast_probe() -> Tuple[bool, List[str], Optional[str]]:
     CF_HDROP = 15
     CF_DIBV5 = 17
     png_fmt = u32.RegisterClipboardFormatW("PNG")
+    mime_png_fmt = u32.RegisterClipboardFormatW("image/png")
 
-    has_img = any(bool(u32.IsClipboardFormatAvailable(fmt)) for fmt in (CF_DIB, CF_DIBV5, CF_BITMAP, png_fmt))
+    has_img = any(bool(u32.IsClipboardFormatAvailable(fmt)) for fmt in (CF_DIB, CF_DIBV5, CF_BITMAP, png_fmt, mime_png_fmt))
     has_drop = bool(u32.IsClipboardFormatAvailable(CF_HDROP))
     has_text = bool(u32.IsClipboardFormatAvailable(CF_UNICODETEXT))
 
@@ -501,6 +512,141 @@ def _win_clipboard_fast_probe() -> Tuple[bool, List[str], Optional[str]]:
     return has_img, [], None
 
 
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+
+def _dib_to_png_bytes(dib: bytes) -> Optional[bytes]:
+    """Convert raw Win32 CF_DIB / CF_DIBV5 (24-bit BGR or 32-bit BGRA/bitfields) to PNG bytes."""
+    if len(dib) < 40:
+        return None
+    header_size = struct.unpack_from("<I", dib, 0)[0]
+    if header_size < 40 or header_size > len(dib):
+        return None
+    width, raw_height, _planes, bpp, compression = struct.unpack_from("<iiHHI", dib, 4)
+    if width <= 0 or raw_height == 0 or bpp not in (24, 32) or compression not in (0, 3):
+        return None
+
+    height = abs(raw_height)
+    top_down = raw_height < 0
+    clr_used = struct.unpack_from("<I", dib, 32)[0]
+    offset = header_size
+    if header_size == 40 and compression == 3:
+        offset += 12
+    offset += clr_used * 4
+
+    stride = ((width * bpp + 31) // 32) * 4
+    if offset + stride * height > len(dib):
+        return None
+
+    rows: List[bytes] = []
+    if bpp == 24:
+        for y in range(height):
+            src_y = y if top_down else (height - 1 - y)
+            base = offset + src_y * stride
+            row_px = bytearray(1 + width * 3)
+            for x in range(width):
+                p = base + x * 3
+                row_px[1 + x * 3] = dib[p + 2]
+                row_px[2 + x * 3] = dib[p + 1]
+                row_px[3 + x * 3] = dib[p]
+            rows.append(bytes(row_px))
+        color_type = 2
+    else:
+        any_alpha = False
+        raw_rgba: List[bytearray] = []
+        for y in range(height):
+            src_y = y if top_down else (height - 1 - y)
+            base = offset + src_y * stride
+            row_px = bytearray(1 + width * 4)
+            for x in range(width):
+                p = base + x * 4
+                a = dib[p + 3]
+                if a:
+                    any_alpha = True
+                row_px[1 + x * 4] = dib[p + 2]
+                row_px[2 + x * 4] = dib[p + 1]
+                row_px[3 + x * 4] = dib[p]
+                row_px[4 + x * 4] = a
+            raw_rgba.append(row_px)
+        if not any_alpha:
+            for row_px in raw_rgba:
+                for x in range(width):
+                    row_px[4 + x * 4] = 255
+        rows = [bytes(r) for r in raw_rgba]
+        color_type = 6
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    idat = zlib.compress(b"".join(rows), level=6)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
+def _win_ctypes_save_clipboard_image(target_png: Path) -> bool:
+    """Fast (<5ms) pure-Python Win32 clipboard image extractor supporting PNG, DIBV5, and DIB."""
+    import ctypes
+
+    u32 = ctypes.windll.user32
+    k32 = ctypes.windll.kernel32
+
+    CF_DIB = 8
+    CF_DIBV5 = 17
+    png_fmt = u32.RegisterClipboardFormatW("PNG")
+    mime_png_fmt = u32.RegisterClipboardFormatW("image/png")
+
+    u32.GetClipboardData.restype = ctypes.c_void_p
+    u32.GetClipboardData.argtypes = [ctypes.c_uint]
+    k32.GlobalLock.restype = ctypes.c_void_p
+    k32.GlobalLock.argtypes = [ctypes.c_void_p]
+    k32.GlobalSize.restype = ctypes.c_size_t
+    k32.GlobalSize.argtypes = [ctypes.c_void_p]
+    k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+
+    for _ in range(3):
+        if u32.OpenClipboard(0):
+            break
+        time.sleep(0.015)
+    else:
+        return False
+
+    try:
+        for fmt in (png_fmt, mime_png_fmt):
+            if fmt and u32.IsClipboardFormatAvailable(fmt):
+                h = u32.GetClipboardData(fmt)
+                if h:
+                    sz = k32.GlobalSize(h)
+                    ptr = k32.GlobalLock(h)
+                    if ptr and sz > 8:
+                        try:
+                            raw = ctypes.string_at(ptr, sz)
+                            if raw.startswith(b"\x89PNG"):
+                                target_png.write_bytes(raw)
+                                return True
+                        finally:
+                            k32.GlobalUnlock(h)
+
+        for fmt in (CF_DIBV5, CF_DIB):
+            if u32.IsClipboardFormatAvailable(fmt):
+                h = u32.GetClipboardData(fmt)
+                if h:
+                    sz = k32.GlobalSize(h)
+                    ptr = k32.GlobalLock(h)
+                    if ptr and sz >= 40:
+                        try:
+                            dib = ctypes.string_at(ptr, sz)
+                        finally:
+                            k32.GlobalUnlock(h)
+                        png_bytes = _dib_to_png_bytes(dib)
+                        if png_bytes:
+                            target_png.write_bytes(png_bytes)
+                            return True
+    except Exception:
+        return False
+    finally:
+        u32.CloseClipboard()
+    return False
+
+
 def _win_powershell_save_clipboard_image(target_png: Path) -> Tuple[List[Attachment], Optional[str]]:
     """Invoke STA PowerShell with retry + System.Drawing to save clipboard bitmap/PNG to disk."""
     ps_script = (
@@ -536,6 +682,7 @@ def _win_powershell_save_clipboard_image(target_png: Path) -> Tuple[List[Attachm
             text=True,
             env=ps_env,
             timeout=12.0,
+            creationflags=0x08000000 if os.name == "nt" else 0,
         )
         out_lines = (proc.stdout or "").splitlines()
         if out_lines and out_lines[0].strip() == "IMAGE" and target_png.exists() and target_png.stat().st_size > 0:
@@ -571,6 +718,8 @@ def capture_clipboard_attachment(workspace: Path) -> Tuple[List[Attachment], Opt
         if has_img:
             attach_dir.mkdir(parents=True, exist_ok=True)
             target_png = attach_dir / f"clip_{uuid.uuid4().hex[:8]}.png"
+            if _win_ctypes_save_clipboard_image(target_png) and target_png.exists() and target_png.stat().st_size > 0:
+                return [Attachment.from_path(str(target_png))], None
             atts, txt = _win_powershell_save_clipboard_image(target_png)
             if not atts and target_png.exists():
                 try:
@@ -1086,7 +1235,14 @@ class InteractivePromptBar:
                 elif isinstance(key, str) and key.startswith("PASTE:"):
                     if ctrl_v_watcher is not None:
                         ctrl_v_watcher.note_paste()
-                    _insert_pasted_text(key[6:])
+                    paste_payload = key[6:]
+                    if not paste_payload.strip():
+                        atts, clip_txt = capture_clipboard_attachment(self.workspace)
+                        _append_unique_attachments(atts)
+                        if clip_txt:
+                            _insert_pasted_text(clip_txt)
+                    else:
+                        _insert_pasted_text(paste_payload)
                 elif key == "ESC":
                     if buf:
                         buf = ""

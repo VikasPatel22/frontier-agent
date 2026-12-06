@@ -109,7 +109,12 @@ class FrontierAgent:
             "- Never fabricate numbers, test results, file contents, or versions not directly observed.",
         ]
         if global_md:
-            extra.append(f"### Global User Instructions ({shorten_path(self.config_mgr.home / 'FRONTIER.md')})\n{global_md}")
+            f_path = shorten_path(self.config_mgr.home / "FRONTIER.md")
+            extra.append(
+                f"### Global User Instructions ({f_path})\n"
+                f"Read and obey ALL rules inside the `<frontier_md>` block below verbatim (everything between the tags is from `{f_path}`):\n"
+                f"<frontier_md path=\"{f_path}\">\n{global_md}\n</frontier_md>"
+            )
         if repo_ctx:
             extra.append(repo_ctx)
         if skills_ctx:

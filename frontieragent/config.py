@@ -101,7 +101,7 @@ def ensure_global_frontier_md(home_dir: Optional[Path] = None) -> Path:
     return target
 
 
-def load_global_frontier_md(home_dir: Optional[Path] = None, max_chars: int = 4000) -> str:
+def load_global_frontier_md(home_dir: Optional[Path] = None, max_chars: int = 12000) -> str:
     """Create (if missing) and read ~/.frontier/FRONTIER.md user instructions."""
     target = ensure_global_frontier_md(home_dir)
     if not target.exists() or not target.is_file():
@@ -462,8 +462,11 @@ def discover_project_context(workspace: Path, skip_frontier_md: bool = False) ->
         mem_file = workspace / mem_name
         if mem_file.exists() and mem_file.is_file():
             try:
-                text = mem_file.read_text(encoding="utf-8", errors="replace")[:4000]
-                sections.append(f"### Project Instructions ({mem_name})\n{text}")
+                text = mem_file.read_text(encoding="utf-8", errors="replace")[:8000]
+                sections.append(
+                    f"### Project Instructions ({mem_name})\n"
+                    f"<project_instructions file=\"{mem_name}\">\n{text}\n</project_instructions>"
+                )
             except OSError:
                 pass
 

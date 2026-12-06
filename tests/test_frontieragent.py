@@ -147,12 +147,33 @@ class TestFrontierAgentSuite(unittest.TestCase):
         global_lines = global_md_path.read_text(encoding="utf-8").splitlines()
         self.assertLess(len(global_lines), 10)
 
-        # User customizations to ~/.frontier/FRONTIER.md are preserved and loaded into FrontierAgent
-        global_md_path.write_text("# User Rules\n- Always use pytest fixtures.\n", encoding="utf-8")
+        # User customizations with multiple H1/H2 headings to ~/.frontier/FRONTIER.md are preserved and loaded inside <frontier_md>
+        global_md_path.write_text(
+            "# User Rules\n- Always use pytest fixtures.\n\n# Gravitas Protocol\n1. Verify before claiming.\n",
+            encoding="utf-8",
+        )
         self.assertEqual(ensure_global_frontier_md(self.cfg_mgr.home), global_md_path)
         self.assertIn("Always use pytest fixtures.", load_global_frontier_md(self.cfg_mgr.home))
+        self.assertIn("# Gravitas Protocol", load_global_frontier_md(self.cfg_mgr.home))
         agent = FrontierAgent(workspace=self.workspace, config_mgr=self.cfg_mgr)
-        self.assertIn("Always use pytest fixtures.", agent.memory.messages[0].content)
+        sys_prompt = agent.memory.messages[0].content
+        self.assertIn("<frontier_md", sys_prompt)
+        self.assertIn("Verify before claiming.", sys_prompt)
+        self.assertIn("</frontier_md>", sys_prompt)
+
+        # Verify pure-Python DIB->PNG converter handles 32-bit GDI screenshot DIBs cleanly
+        import struct
+        from frontieragent.ui.prompt_bar import _dib_to_png_bytes
+
+        dib32 = struct.pack("<IiiHHIIIIII", 40, 2, 2, 1, 32, 0, 16, 0, 0, 0, 0) + (b"\x10\x20\x30\x00" * 4)
+        png32 = _dib_to_png_bytes(dib32)
+        self.assertIsNotNone(png32)
+        self.assertTrue(png32.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        dib24 = struct.pack("<IiiHHIIIIII", 40, 1, -1, 1, 24, 0, 4, 0, 0, 0, 0) + b"\x11\x22\x33\x00"
+        png24 = _dib_to_png_bytes(dib24)
+        self.assertIsNotNone(png24)
+        self.assertTrue(png24.startswith(b"\x89PNG\r\n\x1a\n"))
 
     # 2. Unconfigured Provider Fails Clearly
     def test_unconfigured_provider_error(self) -> None:
