@@ -1096,7 +1096,7 @@ def cmd_interactive(args: argparse.Namespace) -> int:
         mode_getter=_mode_getter,
         mode_setter=_mode_setter,
         ui_queue=ui_queue,
-        workspace=agent.workspace,
+        workspace=workspace,
     )
     agent = FrontierAgent(workspace=workspace, config=cfg, config_mgr=cfg_mgr, approval_gate=gate)
     agent_holder["agent"] = agent

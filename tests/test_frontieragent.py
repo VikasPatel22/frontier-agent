@@ -2420,6 +2420,37 @@ class TestFrontierAgentSuite(unittest.TestCase):
             if "cfg_home" in locals():
                 shutil.rmtree(cfg_home, ignore_errors=True)
 
+    # 37. v0.4.1: Regression check that run_repl initializes gate & agent cleanly without UnboundLocalError
+    def test_v041_cmd_interactive_startup_smoke(self) -> None:
+        import argparse
+        import shutil
+        from unittest.mock import patch
+        from frontieragent.cli import cmd_interactive
+
+        ws = Path(tempfile.mkdtemp(prefix="fa_repl_"))
+        home = Path(tempfile.mkdtemp(prefix="fa_repl_home_"))
+        try:
+            args = argparse.Namespace(
+                workspace=str(ws),
+                mode=None,
+                model=None,
+                provider=None,
+                base_url=None,
+                theme=None,
+                yes=True,
+                attach=[],
+                non_interactive=True,
+                sandbox="local",
+                max_steps=None,
+            )
+            with patch("frontieragent.cli.ConfigManager", return_value=ConfigManager(home_dir=home)):
+                with patch("frontieragent.ui.prompt_bar.InteractivePromptBar.read_prompt", return_value=("/exit", [])):
+                    rc = cmd_interactive(args)
+            self.assertEqual(rc, 0)
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+            shutil.rmtree(home, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
