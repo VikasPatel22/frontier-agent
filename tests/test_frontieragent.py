@@ -2567,6 +2567,64 @@ class TestFrontierAgentSuite(unittest.TestCase):
             shutil.rmtree(ws, ignore_errors=True)
             shutil.rmtree(home, ignore_errors=True)
 
+    # 40. v0.4.4: OpenAICompatAdapter preserves extra_content.google.thought_signature across custom Gemini gateways
+    def test_v044_openai_compat_gemini_extra_content_thought_signature(self) -> None:
+        from unittest.mock import patch
+        from frontieragent.models.openai_compat import OpenAICompatAdapter
+
+        adapter = OpenAICompatAdapter(
+            provider_name="custom",
+            model="gemini-4-hydrogen",
+            api_key="gw-key",
+            api_base="https://apifrontiergateway.example.workers.dev/v1",
+        )
+        seen_bodies: List[Dict[str, Any]] = []
+
+        def _fake_post(url: str, payload: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+            seen_bodies.append(payload)
+            if len(seen_bodies) == 1:
+                return {
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_gw_1",
+                                "type": "function",
+                                "function": {"name": "ask_user", "arguments": "{\"question\":\"Stack?\"}"},
+                                "extra_content": {"google": {"thought_signature": "sig_custom_gw_777"}},
+                            }],
+                        },
+                        "finish_reason": "tool_calls",
+                    }]
+                }
+            return {"choices": [{"message": {"role": "assistant", "content": "Done"}, "finish_reason": "stop"}]}
+
+        with patch("frontieragent.models.openai_compat.post_json", side_effect=_fake_post):
+            r1 = adapter.chat([LLMMessage(role="user", content="start")])
+            self.assertEqual(r1.tool_calls[0].thought_signature, "sig_custom_gw_777")
+
+            r2 = adapter.chat([
+                LLMMessage(role="user", content="start"),
+                LLMMessage(role="assistant", content="", tool_calls=r1.tool_calls),
+                LLMMessage(role="tool", tool_call_id="call_gw_1", tool_name="ask_user", content="Python"),
+            ])
+            self.assertEqual(r2.content, "Done")
+            sent_tc = seen_bodies[1]["messages"][1]["tool_calls"][0]
+            self.assertEqual(sent_tc["extra_content"]["google"]["thought_signature"], "sig_custom_gw_777")
+
+            # Missing signature fallback on Gemini model over OpenAI compat uses skip_thought_signature_validator
+            seen_bodies.clear()
+            adapter.chat([
+                LLMMessage(role="user", content="resume"),
+                LLMMessage(role="assistant", content="", tool_calls=[ToolCallRequest(id="c0", name="list_dir", arguments={})]),
+                LLMMessage(role="tool", tool_call_id="c0", tool_name="list_dir", content="[]"),
+            ])
+            self.assertEqual(
+                seen_bodies[0]["messages"][1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+                "skip_thought_signature_validator",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -101,8 +101,13 @@ class OpenAICompatAdapter(BaseModelAdapter):
                 entry["content"] = msg.content
 
             if msg.tool_calls:
-                entry["tool_calls"] = [
-                    {
+                is_gem_route = any(
+                    tok in (self.model or "").lower()
+                    for tok in ("gemini-2.5", "gemini-3", "gemini-4", "gemini-5", "gemini/", "thinking")
+                )
+                tc_out: List[Dict[str, Any]] = []
+                for tc_idx, tc in enumerate(msg.tool_calls):
+                    tc_obj: Dict[str, Any] = {
                         "id": tc.id,
                         "type": "function",
                         "function": {
@@ -110,8 +115,12 @@ class OpenAICompatAdapter(BaseModelAdapter):
                             "arguments": json.dumps(tc.arguments),
                         },
                     }
-                    for tc in msg.tool_calls
-                ]
+                    if tc.thought_signature:
+                        tc_obj["extra_content"] = {"google": {"thought_signature": tc.thought_signature}}
+                    elif tc_idx == 0 and is_gem_route:
+                        tc_obj["extra_content"] = {"google": {"thought_signature": "skip_thought_signature_validator"}}
+                    tc_out.append(tc_obj)
+                entry["tool_calls"] = tc_out
             formatted_msgs.append(entry)
 
         payload: Dict[str, Any] = {
@@ -179,9 +188,16 @@ class OpenAICompatAdapter(BaseModelAdapter):
                 _emit_phase("drafting", "Drafting tool call...")
                 for tc_d in tc_deltas:
                     idx = int(tc_d.get("index", 0))
-                    entry = stream_tc_map.setdefault(idx, {"id": "", "name": "", "arg_parts": []})
+                    entry = stream_tc_map.setdefault(idx, {"id": "", "name": "", "arg_parts": [], "thought_signature": None})
                     if tc_d.get("id"):
                         entry["id"] = str(tc_d["id"])
+                    extra = tc_d.get("extra_content")
+                    if isinstance(extra, dict):
+                        g_extra = extra.get("google")
+                        if isinstance(g_extra, dict) and g_extra.get("thought_signature"):
+                            entry["thought_signature"] = str(g_extra["thought_signature"])
+                    elif tc_d.get("thought_signature"):
+                        entry["thought_signature"] = str(tc_d["thought_signature"])
                     fn_d = tc_d.get("function") or {}
                     if fn_d.get("name"):
                         entry["name"] += str(fn_d["name"])
@@ -272,6 +288,7 @@ class OpenAICompatAdapter(BaseModelAdapter):
                         id=entry["id"] or f"oai_{uuid.uuid4().hex[:8]}",
                         name=entry["name"],
                         arguments=parsed_args if isinstance(parsed_args, dict) else {},
+                        thought_signature=entry.get("thought_signature"),
                     )
                 )
             p_tok = int(stream_usage.get("prompt_tokens", 0))
@@ -316,11 +333,20 @@ class OpenAICompatAdapter(BaseModelAdapter):
                 parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
             except json.JSONDecodeError:
                 parsed_args = {}
+            sig = None
+            extra = tc.get("extra_content")
+            if isinstance(extra, dict):
+                g_extra = extra.get("google")
+                if isinstance(g_extra, dict) and g_extra.get("thought_signature"):
+                    sig = str(g_extra["thought_signature"])
+            if not sig and tc.get("thought_signature"):
+                sig = str(tc["thought_signature"])
             tool_calls.append(
                 ToolCallRequest(
                     id=tc.get("id") or f"oai_{uuid.uuid4().hex[:8]}",
                     name=fn.get("name", ""),
                     arguments=parsed_args,
+                    thought_signature=sig,
                 )
             )
 

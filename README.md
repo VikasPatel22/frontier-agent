@@ -107,12 +107,12 @@ pip install -e ".[all]"
 python -m playwright install chromium
 ```
 
-### Full Stack + VS Code Extension (`VikasPatel22.frontieragent-cockpit` v0.4.2)
+### Full Stack + VS Code Extension (`VikasPatel22.frontieragent-cockpit` v0.4.3)
 
-- **VS Code Extension ID:** `VikasPatel22.frontieragent-cockpit` (install from Marketplace UI, [GitHub Releases](https://github.com/VikasPatel22/frontier-agent-vscode/releases/latest) `frontieragent-cockpit-0.4.2.vsix`, or build from source):
+- **VS Code Extension ID:** `VikasPatel22.frontieragent-cockpit` (install from Marketplace UI, [GitHub Releases](https://github.com/VikasPatel22/frontier-agent-vscode/releases/latest) `frontieragent-cockpit-0.4.3.vsix`, or build from source):
 
 ```bash
-git clone https://github.com/VikasPatel22/frontier-agent-vscode.git && cd frontier-agent-vscode && npm install && npm test && npx @vscode/vsce package --no-dependencies && code --install-extension ./frontieragent-cockpit-0.4.2.vsix --force
+git clone https://github.com/VikasPatel22/frontier-agent-vscode.git && cd frontier-agent-vscode && npm install && npm test && npx @vscode/vsce package --no-dependencies && code --install-extension ./frontieragent-cockpit-0.4.3.vsix --force
 ```
 
 All provider configs, MCP server manifests (`~/.frontier/mcp.json`), sessions, and modular skills are saved cleanly under `~/.frontier/` (`~/.frontier/skills/`).
