@@ -47,20 +47,41 @@
 
 ## Quickstart
 
+### Minimal Core (Zero-Bloat, System Chrome/Edge CDP)
+
 ```bash
 pip install frontieragent
 frontier
 ```
 
-Or install editable from source:
+### Full Everything (`[docs]` + `[browser]` Playwright + Chromium Binary)
+
+**macOS / Linux / Git Bash:**
+```bash
+pip install --upgrade "frontieragent[all]" && python -m playwright install chromium
+```
+
+**Windows (PowerShell):**
+```powershell
+pip install --upgrade "frontieragent[all]"; if ($?) { python -m playwright install chromium }
+```
+
+### Editable Source Install
 
 ```bash
 git clone https://github.com/VikasPatel22/frontier-agent.git
 cd frontier-agent
-pip install -e .
+pip install -e ".[all]"
+python -m playwright install chromium
 ```
 
-All provider configs, sessions, and modular skills are saved cleanly under `~/.frontier/` (`~/.frontier/skills/`).
+### Full Stack + VS Code Extension (`frontier-agent-vscode` v0.3.0)
+
+```bash
+pip install --upgrade "frontieragent[all]" && python -m playwright install chromium && git clone https://github.com/VikasPatel22/frontier-agent-vscode.git && cd frontier-agent-vscode && npm install && npx @vscode/vsce package --no-dependencies && code --install-extension ./frontier-agent-vscode-0.3.0.vsix --force
+```
+
+All provider configs, MCP server manifests (`~/.frontier/mcp.json`), sessions, and modular skills are saved cleanly under `~/.frontier/` (`~/.frontier/skills/`).
 
 ### Launch Interactive Terminal Cockpit
 
@@ -95,6 +116,14 @@ frontier run "Add unit tests for parser.py and run pytest" --mode auto --trace t
 
 # Free live web search
 frontier ask "FastAPI lifespan context manager"
+
+# Manage MCP servers (~/.frontier/mcp.json & .frontier/mcp.json)
+frontier mcp add postgres -- npx -y @modelcontextprotocol/server-postgres postgresql://localhost/db
+frontier mcp add docs --url https://mcp.example.com/mcp
+frontier mcp list
+frontier mcp disable docs
+frontier mcp enable docs
+frontier mcp remove docs
 ```
 
 ### Interactive Shortcuts & Slash Commands
@@ -110,6 +139,8 @@ frontier ask "FastAPI lifespan context manager"
 | `ESC × 2` | Press `Esc` twice on empty prompt to exit cleanly (`ESC` mid-turn cancels run) |
 | `/btw <question>` | Ask quick side question even while agent turn is running |
 | `/skills` | Browse, pin, preview, or install modular `SKILL.md` skills into `~/.frontier/skills/` |
+| `/mcp` | List, add, reload, enable/disable, or remove stdio/HTTP MCP servers (`/mcp add <name> <cmd-or-url>`) |
+| `/steps [n]` | View or set `max_steps` per turn (default `60`) |
 | `/resume` / `/rewind` | Restore saved sessions or roll back conversation + file edits to any recent prompt |
 | `/provider`, `/key`, `/endpoint` | Guided setup for Gemini/OpenAI/Anthropic/OpenRouter/Ollama or custom URLs |
 | `/models`, `/model` | Fetch & display live endpoint models and hot-switch active model |
