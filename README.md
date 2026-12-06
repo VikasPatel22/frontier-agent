@@ -49,7 +49,7 @@
 
 ### Zero-Setup Universal One-Line Installers (Recommended)
 
-Automatically installs or upgrades `frontier` + `fnr` (standalone `frontier.exe` on Windows / `frontieragent[all]` + Chromium on macOS & Linux), syncs `FRONTIER.md` + `skills.zip` into `~/.frontier/`, preserves `config.json` & `mcp.json`, installs `git` & `node` if missing, and installs the `FrontierAgent Cockpit` VS Code extension when `code` CLI is available:
+Automatically installs or upgrades `frontier` + `fnr` (standalone `frontier.exe` on Windows / `frontieragent[all]` + Chromium on macOS & Linux), syncs `FRONTIER.md` + `skills.zip` into `~/.frontier/`, preserves `config.json` & `mcp.json`, and installs `git` & `node` if missing:
 
 **Windows (PowerShell):**
 ```powershell
