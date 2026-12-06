@@ -16,7 +16,13 @@ from .types import (
     TurnResult,
     format_attachments_summary,
 )
-from .config import ConfigManager, discover_project_context, initialize_frontier_md
+from .config import (
+    ConfigManager,
+    discover_project_context,
+    ensure_global_frontier_md,
+    initialize_frontier_md,
+    load_global_frontier_md,
+)
 from .memory import AgentMemory
 from .core.agent import FrontierAgent
 from .core.loop import CognitiveLoop
@@ -39,7 +45,9 @@ __all__ = [
     "AgentCockpit",
     "ConfigManager",
     "discover_project_context",
+    "ensure_global_frontier_md",
     "initialize_frontier_md",
+    "load_global_frontier_md",
     "AgentConfig",
     "AgentActionRecord",
     "Attachment",

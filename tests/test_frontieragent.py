@@ -26,7 +26,13 @@ from frontieragent import (
     initialize_frontier_md,
 )
 from frontieragent.cli import _parse_attachments_from_prompt, handle_slash_command
-from frontieragent.config import fetch_endpoint_models, get_frontier_home, mask_secret
+from frontieragent.config import (
+    ensure_global_frontier_md,
+    fetch_endpoint_models,
+    get_frontier_home,
+    load_global_frontier_md,
+    mask_secret,
+)
 from frontieragent.models.anthropic import AnthropicAdapter
 from frontieragent.models.base import ModelProviderError, split_think_tags
 from frontieragent.models.gemini import GeminiAdapter
@@ -132,7 +138,21 @@ class TestFrontierAgentSuite(unittest.TestCase):
 
         md_path = initialize_frontier_md(self.workspace)
         self.assertTrue(md_path.exists())
-        self.assertIn("FRONTIER.md", md_path.read_text(encoding="utf-8"))
+        md_text = md_path.read_text(encoding="utf-8")
+        self.assertIn("FRONTIER.md", md_text)
+        self.assertLess(len(md_text.splitlines()), 10)
+
+        global_md_path = self.cfg_mgr.home / "FRONTIER.md"
+        self.assertTrue(global_md_path.exists())
+        global_lines = global_md_path.read_text(encoding="utf-8").splitlines()
+        self.assertLess(len(global_lines), 10)
+
+        # User customizations to ~/.frontier/FRONTIER.md are preserved and loaded into FrontierAgent
+        global_md_path.write_text("# User Rules\n- Always use pytest fixtures.\n", encoding="utf-8")
+        self.assertEqual(ensure_global_frontier_md(self.cfg_mgr.home), global_md_path)
+        self.assertIn("Always use pytest fixtures.", load_global_frontier_md(self.cfg_mgr.home))
+        agent = FrontierAgent(workspace=self.workspace, config_mgr=self.cfg_mgr)
+        self.assertIn("Always use pytest fixtures.", agent.memory.messages[0].content)
 
     # 2. Unconfigured Provider Fails Clearly
     def test_unconfigured_provider_error(self) -> None:

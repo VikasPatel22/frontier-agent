@@ -67,7 +67,7 @@ def get_frontier_home() -> Path:
     if not override:
         legacy = Path.home() / ".frontieragent"
         if legacy.exists() and legacy.is_dir():
-            for fname in ("config.json", "trusted.json"):
+            for fname in ("config.json", "trusted.json", "FRONTIER.md"):
                 src = legacy / fname
                 dst = home / fname
                 if src.exists() and not dst.exists():
@@ -76,6 +76,40 @@ def get_frontier_home() -> Path:
                     except OSError:
                         pass
     return home
+
+
+DEFAULT_GLOBAL_FRONTIER_MD = (
+    "# FRONTIER.md — Global User Instructions\n"
+    "\n"
+    "- Keep replies concise and report only verified files, symbols, and outputs.\n"
+    "- Prefer surgical `edit_file` diffs and run checks/tests after edits.\n"
+    "\n"
+    "<!-- Add your personal preferences, workflows, or custom rules below -->\n"
+)
+
+
+def ensure_global_frontier_md(home_dir: Optional[Path] = None) -> Path:
+    """Ensure ~/.frontier/FRONTIER.md exists with a concise (<10 lines) starter guide."""
+    home = Path(home_dir) if home_dir else get_frontier_home()
+    home.mkdir(parents=True, exist_ok=True)
+    target = home / "FRONTIER.md"
+    if not target.exists():
+        try:
+            target.write_text(DEFAULT_GLOBAL_FRONTIER_MD, encoding="utf-8")
+        except OSError:
+            pass
+    return target
+
+
+def load_global_frontier_md(home_dir: Optional[Path] = None, max_chars: int = 4000) -> str:
+    """Create (if missing) and read ~/.frontier/FRONTIER.md user instructions."""
+    target = ensure_global_frontier_md(home_dir)
+    if not target.exists() or not target.is_file():
+        return ""
+    try:
+        return target.read_text(encoding="utf-8", errors="replace").strip()[:max_chars]
+    except OSError:
+        return ""
 
 
 def get_frontier_skills_dir(home_dir: Optional[Path] = None) -> Path:
@@ -95,6 +129,7 @@ class ConfigManager:
         self.skills_dir = get_frontier_skills_dir(self.home)
         self.config_path = self.home / "config.json"
         self.trusted_path = self.home / "trusted.json"
+        self.global_frontier_md = ensure_global_frontier_md(self.home)
 
     def load_raw(self) -> Dict[str, Any]:
         if not self.config_path.exists():
@@ -418,11 +453,12 @@ def shorten_path(path: Path) -> str:
         return str(path.resolve())
 
 
-def discover_project_context(workspace: Path) -> str:
+def discover_project_context(workspace: Path, skip_frontier_md: bool = False) -> str:
     """Build concise repository context from FRONTIER.md / AGENTS.md / directory layout & git."""
     sections: List[str] = []
 
-    for mem_name in ("FRONTIER.md", "AGENTS.md", "CLAUDE.md"):
+    mem_names = ("AGENTS.md", "CLAUDE.md") if skip_frontier_md else ("FRONTIER.md", "AGENTS.md", "CLAUDE.md")
+    for mem_name in mem_names:
         mem_file = workspace / mem_name
         if mem_file.exists() and mem_file.is_file():
             try:
@@ -469,7 +505,7 @@ def discover_project_context(workspace: Path) -> str:
 
 
 def initialize_frontier_md(workspace: Path) -> Path:
-    """Scan workspace and synthesize a clean FRONTIER.md project memory guide."""
+    """Scan workspace and synthesize a concise (<10 lines) FRONTIER.md project memory guide."""
     entries = [e.name for e in workspace.iterdir() if not e.name.startswith(".")]
     test_cmd = "pytest"
     if (workspace / "package.json").exists():
@@ -480,14 +516,13 @@ def initialize_frontier_md(workspace: Path) -> Path:
         test_cmd = "go test ./..."
 
     content = (
-        f"# FRONTIER.md — Project Guide\n\n"
-        f"- **Workspace:** `{workspace.name}`\n"
-        f"- **Detected Test Runner:** `{test_cmd}`\n"
-        f"- **Top-Level Structure:** {', '.join(sorted(entries)[:25])}\n\n"
-        f"## Agent Conventions\n"
-        f"- Prefer surgical `edit_file` changes over full file overwrites.\n"
-        f"- Always run syntax checks / tests (`{test_cmd}`) after edits.\n"
-        f"- Ground all factual technical claims using `search_web` / `read_file`.\n"
+        f"# FRONTIER.md — {workspace.name}\n"
+        f"\n"
+        f"- Test command: `{test_cmd}`\n"
+        f"- Entries: {', '.join(sorted(entries)[:15])}\n"
+        f"- Use surgical `edit_file` diffs and run tests after edits.\n"
+        f"\n"
+        f"<!-- Add project notes or custom agent rules below -->\n"
     )
     target = workspace / "FRONTIER.md"
     target.write_text(content, encoding="utf-8")

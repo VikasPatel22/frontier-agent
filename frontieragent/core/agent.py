@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from frontierharness import CheckpointManager, PromptBuilder
 
-from ..config import ConfigManager, discover_project_context
+from ..config import ConfigManager, discover_project_context, load_global_frontier_md, shorten_path
 from ..memory import AgentMemory
 from ..models.base import BaseModelAdapter
 from ..models.router import CognitiveModelRouter
@@ -92,7 +92,11 @@ class FrontierAgent:
             role=role_name,
             workspace_root=str(self.workspace),
         )
-        repo_ctx = discover_project_context(self.workspace)
+        global_md = load_global_frontier_md(self.config_mgr.home)
+        repo_ctx = discover_project_context(
+            self.workspace,
+            skip_frontier_md=(self.workspace.resolve() == self.config_mgr.home.resolve()),
+        )
         skills_ctx = self.skills.build_system_prompt_section()
         lessons = self.memory.load_recent_lessons()
 
@@ -104,6 +108,8 @@ class FrontierAgent:
             "- Use `edit_file` for surgical diffs; prefer `verify_workspace` after edits.",
             "- Never fabricate numbers, test results, file contents, or versions not directly observed.",
         ]
+        if global_md:
+            extra.append(f"### Global User Instructions ({shorten_path(self.config_mgr.home / 'FRONTIER.md')})\n{global_md}")
         if repo_ctx:
             extra.append(repo_ctx)
         if skills_ctx:
